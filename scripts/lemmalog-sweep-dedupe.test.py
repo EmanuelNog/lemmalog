@@ -1,17 +1,18 @@
-import importlib.util, pathlib, sys
+import importlib.util, pathlib
 spec = importlib.util.spec_from_file_location("sweep", pathlib.Path(__file__).with_name("lemmalog-sweep.py"))
 sw = importlib.util.module_from_spec(spec); spec.loader.exec_module(sw)
 
 def fact(s, r, o):
     return {"subject": s, "relation": r, "object": o, "line": f"{s} --{r}--> {o}"}
 
-kept, drops = sw._filter_facts([fact("a", "r", "x"), fact("a", "r", "x")], set(), set(), set())
-assert len(kept) == 1, kept
-assert [d["reason"] for d in drops] == ["duplicate"], drops
-
-# subject case folds (store canonicalises it), object case does not (paths and IDs are case-sensitive)
-kept, drops = sw._filter_facts([fact("A", "r", "x"), fact("a", "r", "X")], set(), set(), set())
+kept, dups = sw.dedupe_kept([fact("a", "r", "x"), fact("a", "r", "x")])
+assert len(kept) == 1 and len(dups) == 1, (kept, dups)
+# identity matches the store: case is significant, so A/a and x/X are different entities
+kept, dups = sw.dedupe_kept([fact("A", "r", "x"), fact("a", "r", "X")])
+assert len(kept) == 2 and not dups, (kept, dups)
+# whitespace-only difference collapses
+kept, dups = sw.dedupe_kept([fact("a", "r", "x y"), fact("a", "r", "x  y")])
+assert len(kept) == 1 and len(dups) == 1, (kept, dups)
+kept, dups = sw.dedupe_kept([fact("a", "r1", "x"), fact("a", "r2", "x")])
 assert len(kept) == 2, kept
-kept, drops = sw._filter_facts([fact("A", "r", "x"), fact("a", "r", "x")], set(), set(), set())
-assert len(kept) == 1 and drops[0]["reason"] == "duplicate", (kept, drops)
 print("dedupe ok")

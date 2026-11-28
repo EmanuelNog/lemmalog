@@ -140,6 +140,23 @@ EXTRACT_MAX_TOKENS = 2400
 #: The ONE retry a `finish_reason == "length"` reply earns: more room, same prompt. A
 #: second truncation is reported (`truncated_retry`), never chased a third time.
 EXTRACT_RETRY_MAX_TOKENS = 3600
+
+
+def effective_max_tokens(retry: bool = False, env: dict | None = None) -> int:
+    """The ceiling ONE call may use - and the value the manifest must record (br-gx5.134.26).
+
+    Two ceilings, two knobs: LEMMALOG_MAX_TOKENS governs the first request and
+    LEMMALOG_RETRY_MAX_TOKENS the truncation retry. Reading the request knob on every call
+    silently cut a 3600 retry to 2400, so the manifest reported a ceiling that was never sent.
+    """
+    env = os.environ if env is None else env
+    key, default = (("LEMMALOG_RETRY_MAX_TOKENS", EXTRACT_RETRY_MAX_TOKENS) if retry
+                    else ("LEMMALOG_MAX_TOKENS", EXTRACT_MAX_TOKENS))
+    try:
+        value = int(env.get(key) or default)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
 DEFAULT_BUDGET_S = 120.0
 LOCK_WAIT_S = 5.0
 # What one extraction actually sends (br-gx5.22). A session longer than this is swept at
@@ -183,6 +200,8 @@ DEFAULT_FALLBACK_MODEL = "deepseek-v4.1-flash"
 REPLY_HEAD_CHARS = 400
 #: Evidence rows a manifest keeps for punctuation-sanitised facts (br-gx5.37).
 SANITIZED_EVIDENCE_MAX = 50
+#: br-gx5.134.25: how many collapsed duplicate rows the manifest carries verbatim.
+DUPLICATE_ROWS_KEPT = 20
 #: Roles a chat-completions request may carry. Everything else in the `messages` table is
 #: Hermes-internal bookkeeping (`session_meta`) and must never reach the provider: the
 #: router refuses the whole request with HTTP 400 "chat message role session_meta is not
@@ -1077,6 +1096,36 @@ def object_shape(obj: str) -> str:
     return "unshaped"
 
 
+def _dedupe_key(fact: dict) -> tuple:
+    """(subject, relation, object) with the whitespace normalized, nothing else.
+
+    Case is NOT folded and punctuation is NOT stripped: the store treats those as different
+    entities, and a dedupe broader than the store's identity would silently drop a fact it
+    would have kept as its own row (br-gx5.134.25/.32).
+    """
+    return tuple(re.sub(r"\s+", " ", str(fact.get(k) or "")).strip()
+                 for k in ("subject", "relation", "object"))
+
+
+def dedupe_kept(kept: list[dict]) -> tuple[list[dict], list[dict]]:
+    """One row per (session, subject, relation, object); duplicates are their own bucket.
+
+    Runs at INGEST, after _filter_facts and before timestamp attribution. The measurement-side
+    judge_v2.dedupe_facts keys on (session, line) and cannot see two different source lines
+    asserting one fact; this runs on the triple itself. Returns (kept, duplicates).
+    """
+    seen: set = set()
+    out, dups = [], []
+    for fact in kept:
+        key = _dedupe_key(fact)
+        if key in seen:
+            dups.append(fact)
+            continue
+        seen.add(key)
+        out.append(fact)
+    return out, dups
+
+
 def object_in_transcript(obj: str, messages: list[dict]) -> bool:
     """Is this exact value present in the session text? Mechanical, case- and space-insensitive."""
     want = _collapse(obj)
@@ -1756,24 +1805,6 @@ def _filter_facts(parsed: list[dict], declared, allow: set[str], deny: set[str],
         suppressed = [f for f in kept if f.get("relation") in NOTE_CLASS_RELATIONS]
         kept = [f for f in kept if f.get("relation") not in NOTE_CLASS_RELATIONS]
         drops.extend(_drop_row(f, "note_suppressed") for f in suppressed)
-    # br-gx5.134.25: the same triple is emitted more than once in a single sweep (measured
-    # 219/759 = 28.9% across nine dev manifests). The store answers `noop` for them, but they
-    # still inflate facts_written and every count downstream, so they are dropped here and
-    # reported as `duplicate` instead of being counted as fresh facts.
-    # Identity matches the STORE's: case and punctuation are significant (the live implementation
-    # found the same; folding case here would drop a row the store keeps as its own entity).
-    seen: dict[tuple, str] = {}
-    deduped: list[dict] = []
-    for fact in kept:
-        key = (re.sub(r"\s+", " ", str(fact.get("subject", "")).strip()),
-               re.sub(r"\s+", " ", str(fact.get("relation", "")).strip()),
-               re.sub(r"\s+", " ", str(fact.get("object", "")).strip()))
-        if key in seen:
-            drops.append(_drop_row(fact, "duplicate"))
-            continue
-        seen[key] = fact.get("line", "")
-        deduped.append(fact)
-    kept = deduped
     return kept, drops
 
 
@@ -1940,7 +1971,7 @@ def call_model(route: dict, messages: list[dict], instruction: str, timeout: flo
                max_tokens: int | None = None, session_id: str = "") -> tuple[str, dict, str]:
     """ONE provider call. No retries here: the single truncation retry is decided by the
     caller, so this function's bill is always exactly one request (br-gx5.42)."""
-    max_tokens = int(os.environ.get("LEMMALOG_MAX_TOKENS") or max_tokens or EXTRACT_MAX_TOKENS)
+    max_tokens = max_tokens or effective_max_tokens()
     body = {
         "model": route["model"],
         "temperature": 0,
@@ -2447,7 +2478,7 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
         return finish("error", "model_unavailable")
 
     try:
-        text, usage, finish_reason = attempt(route["model"], EXTRACT_MAX_TOKENS)
+        text, usage, finish_reason = attempt(route["model"], effective_max_tokens())
     except SweepError as exc:
         if not (is_model_unavailable(str(exc)) or is_proxied_upstream_400(str(exc), route)):
             return finish("error", str(exc))
@@ -2459,7 +2490,7 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
         # model-not-included answer is deterministic too — skip, never loop.
         result["fallback_model"] = fallback
         try:
-            text, usage, finish_reason = attempt(fallback, EXTRACT_MAX_TOKENS)
+            text, usage, finish_reason = attempt(fallback, effective_max_tokens())
         except SweepError as exc2:
             if not is_model_unavailable(str(exc2)):
                 return finish("error", str(exc2))
@@ -2469,7 +2500,7 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     except Exception as exc:  # an injected extractor that blew up
         return finish("error", f"provider:{type(exc).__name__}")
     result["provider_calls"] = 1
-    result["max_tokens"] = int(os.environ.get("LEMMALOG_MAX_TOKENS") or EXTRACT_MAX_TOKENS)
+    result["max_tokens"] = effective_max_tokens()
     result["finish_reason"] = result["finish_reason_first"] = finish_reason
     result.update(parse_usage(usage))
     # br-gx5.42: `finish_reason == "length"` means the reply was cut at the cap — the old
@@ -2479,15 +2510,14 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     if finish_reason == "length" and elapsed() < budget:
         first_text, first_usage = text, usage
         try:
-            text2, usage2, finish2 = attempt(result["model"], EXTRACT_RETRY_MAX_TOKENS)
+            text2, usage2, finish2 = attempt(result["model"], effective_max_tokens(retry=True))
         except SweepError as exc:
             result["truncated_retry"] = True
             result["retry_error"] = str(exc)[:200]
         else:
             result["provider_calls"] = 2
             result["truncated_retry"] = True
-            result["retry_max_tokens"] = int(os.environ.get("LEMMALOG_MAX_TOKENS")
-                                             or EXTRACT_RETRY_MAX_TOKENS)
+            result["retry_max_tokens"] = effective_max_tokens(retry=True)
             result["finish_reason_retry"] = finish2
             result.update(_sum_usage(parse_usage(first_usage), parse_usage(usage2)))
             n_first = sum(1 for f in parse_facts(first_text) if not f.get("malformed"))
@@ -2555,6 +2585,21 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     kept, drops = _filter_facts(parsed, declared, allow, deny, rehomed=rehomed,
                                 sanitized=sanitized_stats, prose_rehomed=prose_rehomed,
                                 table_cells=table_cell_objects(transcript))
+    # br-gx5.134.25/.32: one row per (session, subject, relation, object). Reported as its own
+    # bucket so a collapsed candidate never reads as a fact and never disappears silently.
+    kept, duplicate_rows = dedupe_kept(kept)
+    if duplicate_rows:
+        result["duplicate_facts"] = len(duplicate_rows)
+        result["duplicate_rows"] = [{"line": f.get("line", ""),
+                                     "subject": f.get("subject", ""),
+                                     "relation": f.get("relation", ""),
+                                     "object": f.get("object", "")}
+                                    for f in duplicate_rows][:DUPLICATE_ROWS_KEPT]
+        result["drops"].extend({"line": f.get("line", ""), "reason": "duplicate_fact",
+                                "subject": f.get("subject", ""),
+                                "relation": f.get("relation", ""),
+                                "object": f.get("object", "")}
+                               for f in duplicate_rows)
     result["rehomed_relation"] = dict(sorted(rehomed.items()))
     result["sanitized_punctuation"] = int(sanitized_stats.get("facts", 0))
     result["sanitized"] = list(sanitized_stats.get("rows") or [])
@@ -3191,6 +3236,10 @@ def _write_manifest(env: dict, session_id: str, result: dict, session: dict,
         # candidates the model produced (excluding unparseable lines) and the reason
         # histogram over every candidate that did not survive the filter
         "parsed_candidates": result.get("parsed_candidates", 0),
+        # br-gx5.134.25: candidates collapsed because the session asserted the same
+        # (subject, relation, object) twice. Their own bucket, so they never read as facts.
+        "duplicate_facts": result.get("duplicate_facts", 0),
+        "duplicate_rows": result.get("duplicate_rows") or [],
         # br-gx5.46: evidence for a reply that parsed to nothing (bounded head + size).
         "reply_chars": result.get("reply_chars"),
         "reply_head": result.get("reply_head"),
