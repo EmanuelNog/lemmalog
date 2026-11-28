@@ -18,3 +18,6 @@ lme-ctx/
 
 # per-snapshot embedding caches (benchmark iteration)
 *.snap.embed.json
+
+# python bytecode (scripts/ imports)
+__pycache__/
