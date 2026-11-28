@@ -1760,11 +1760,13 @@ def _filter_facts(parsed: list[dict], declared, allow: set[str], deny: set[str],
     # 219/759 = 28.9% across nine dev manifests). The store answers `noop` for them, but they
     # still inflate facts_written and every count downstream, so they are dropped here and
     # reported as `duplicate` instead of being counted as fresh facts.
+    # Identity matches the STORE's: case and punctuation are significant (the live implementation
+    # found the same; folding case here would drop a row the store keeps as its own entity).
     seen: dict[tuple, str] = {}
     deduped: list[dict] = []
     for fact in kept:
-        key = (re.sub(r"\s+", " ", str(fact.get("subject", "")).strip().lower()),
-               re.sub(r"\s+", " ", str(fact.get("relation", "")).strip()).lower(),
+        key = (re.sub(r"\s+", " ", str(fact.get("subject", "")).strip()),
+               re.sub(r"\s+", " ", str(fact.get("relation", "")).strip()),
                re.sub(r"\s+", " ", str(fact.get("object", "")).strip()))
         if key in seen:
             drops.append(_drop_row(fact, "duplicate"))
