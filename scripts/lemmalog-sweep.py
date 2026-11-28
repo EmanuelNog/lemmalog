@@ -2718,7 +2718,8 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
                 else:
                     row["result"] = kind
                 rows.append(row)
-            claimed = sum(1 for r in rows if r["result"] in ("added", "updated", "noop"))
+            claimed = len({str(r.get("line", "")).strip() for r in rows
+                           if r["result"] in ("added", "updated", "noop")})
             observed = counts["added"] + counts["updated"] + counts["noop"]
             if claimed != observed:
                 for row in rows:
