@@ -2467,7 +2467,7 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     except Exception as exc:  # an injected extractor that blew up
         return finish("error", f"provider:{type(exc).__name__}")
     result["provider_calls"] = 1
-    result["max_tokens"] = EXTRACT_MAX_TOKENS
+    result["max_tokens"] = int(os.environ.get("LEMMALOG_MAX_TOKENS") or EXTRACT_MAX_TOKENS)
     result["finish_reason"] = result["finish_reason_first"] = finish_reason
     result.update(parse_usage(usage))
     # br-gx5.42: `finish_reason == "length"` means the reply was cut at the cap — the old
@@ -2484,7 +2484,8 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
         else:
             result["provider_calls"] = 2
             result["truncated_retry"] = True
-            result["retry_max_tokens"] = EXTRACT_RETRY_MAX_TOKENS
+            result["retry_max_tokens"] = int(os.environ.get("LEMMALOG_MAX_TOKENS")
+                                             or EXTRACT_RETRY_MAX_TOKENS)
             result["finish_reason_retry"] = finish2
             result.update(_sum_usage(parse_usage(first_usage), parse_usage(usage2)))
             n_first = sum(1 for f in parse_facts(first_text) if not f.get("malformed"))
