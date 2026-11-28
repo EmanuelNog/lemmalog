@@ -2562,7 +2562,10 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
 
     # br-gx5.5 follow-up: two mechanical gates before anything reaches the store. Counted, so a
     # manifest shows what was refused and why; LEMMALOG_GATES=off restores the ungated path.
-    kept, gate_rejects, gate_rows = apply_gates(kept, evidence)
+    # br-gx5.134.27: the gate must see the WHOLE session. It used to search only the extraction
+    # window (the tail), so a fact whose evidence sat earlier was refused as
+    # object_not_in_transcript - 77 of 105 measured false drops were this, not a bad rule.
+    kept, gate_rejects, gate_rows = apply_gates(kept, transcript or evidence)
     if gate_rejects:
         result["gate_rejects"] = dict(sorted(gate_rejects.items()))
         result["drops"].extend({"line": f.get("line", ""), "reason": f["reason"],
