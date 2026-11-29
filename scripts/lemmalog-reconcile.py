@@ -97,7 +97,7 @@ HOME = Path.home()
 
 
 SCRIPTS = HOME / ".hermes" / "scripts"
-SWEEP_PY = Path(os.environ.get("LEMMALOG_SWEEP_PY") or (SCRIPTS / "lemmalog-sweep.py"))
+SWEEP_PY = Path(os.environ.get("LEMMALOG_SWEEP_PY") or (SCRIPTS / "lemmalog-end-session-factgen.py"))
 MARK_NAME = "high-water.json"
 LOCK_NAME = "reconcile.lock"
 DEFAULT_MAX_SESSIONS = 4
@@ -119,7 +119,7 @@ class ReconcileError(RuntimeError):
 
 
 def _load_sweep():
-    """Import lemmalog-sweep.py by path (it is a script, not a package)."""
+    """Import lemmalog-end-session-factgen.py by path (it is a script, not a package)."""
     mod = sys.modules.get("lemmalog_sweep")
     if mod is not None:
         return mod

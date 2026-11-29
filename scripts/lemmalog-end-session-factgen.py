@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""lemmalog-sweep — turn a finished session into value facts with no agent action.
+"""lemmalog-end-session-factgen — turn a finished session into value facts, no agent action.
 
 Channel C of the fact layer (growth with zero tool calls in the session). Package P2,
 beads br-gx5.1 (+ br-gx5.14 prefix-preserving call, + br-gx5.9 cost cap).
@@ -55,14 +55,14 @@ HOOK SURFACE (proved, 2026-11-19)
   dispatcher (`lifecycle.finalize_session(session_id=...)`): the payload above arrived on
   stdin. The hook command must be:
 
-    ~/.hermes/scripts/lemmalog-sweep.sh --hook
+    ~/.hermes/scripts/lemmalog-end-session-factgen.sh --hook
 
   which reads that JSON, detaches the sweep, and exits 0 — a 10 s sweep does not hold the
   session close (T4.9). Bind it in config.yaml (NOT this package's file):
 
     hooks:
       on_session_finalize:
-        - command: <HERMES_HOME>/scripts/lemmalog-sweep.sh --hook
+        - command: <HERMES_HOME>/scripts/lemmalog-end-session-factgen.sh --hook
           timeout: 5
 
   and approve it once (`hermes hooks approve` / the allowlist prompt) — a hook that is
@@ -79,12 +79,12 @@ wait out its own 20 s timeout. The reconcile pass, the high-water mark and the
 future-timestamp refusal are P5 (`lemmalog-reconcile.py`, br-gx5.2).
 
 USAGE
-  lemmalog-sweep.py --session <id> [--force] [--dry-run] [--budget S]
+  lemmalog-end-session-factgen.py --session <id> [--force] [--dry-run] [--budget S]
                     [--window-tokens N] [--max-input-tokens N]
-  lemmalog-sweep.py --hook < payload.json      (reads the shell-hook payload on stdin)
-  lemmalog-sweep.py --hook-file PATH           (same, file-backed, for the detached child)
-  lemmalog-sweep.py --pending                  (print {pending, eligible} as JSON)
-  lemmalog-sweep.py --explain <id|latest> [--explain-limit N] [--drops-json <id|latest>]
+  lemmalog-end-session-factgen.py --hook < payload.json      (reads the shell-hook payload on stdin)
+  lemmalog-end-session-factgen.py --hook-file PATH           (same, file-backed, for the detached child)
+  lemmalog-end-session-factgen.py --pending                  (print {pending, eligible} as JSON)
+  lemmalog-end-session-factgen.py --explain <id|latest> [--explain-limit N] [--drops-json <id|latest>]
                                                (reason histogram from an existing manifest;
                                                 never calls the model)
 
@@ -365,7 +365,7 @@ def paths() -> dict:
         "store": store,
         "db": Path(os.environ.get("LEMMALOG_SWEEP_DB") or (HOME / ".hermes/state.db")),
         "dir": sweep_dir,
-        "log": Path(os.environ.get("LEMMALOG_SWEEP_LOG") or (HOME / ".hermes/logs/lemmalog-sweep.log")),
+        "log": Path(os.environ.get("LEMMALOG_SWEEP_LOG") or (HOME / ".hermes/logs/lemmalog-end-session-factgen.log")),
         "envfile": Path(os.environ.get("LEMMALOG_ENV_FILE") or (HOME / ".hermes/.env")),
         "protocol": Path(os.environ.get("LEMMALOG_PROTOCOL")
                          or (HOME / "Projects/lemmalog-eval/longmemeval/run.py")),
@@ -2056,7 +2056,7 @@ def call_model(route: dict, messages: list[dict], instruction: str, timeout: flo
     # The OpenCode edge sits behind Cloudflare: the default `Python-urllib/3.x` agent is
     # answered 403 "error code: 1010" (measured), so name ourselves.
     headers = {"Content-Type": "application/json",
-               "User-Agent": "hermes-lemmalog-sweep/1.0 (+lemmalog fact layer)"}
+               "User-Agent": "hermes-lemmalog-end-session-factgen/1.0 (+lemmalog fact layer)"}
     # br-gx5.100: opencode-go routes by session affinity and REJECTS a request without this
     # header (400 MissingSessionID). Without it every extraction was cold: measured cached=0
     # on call 1 and 3584/3597 on calls 2-3 once the header was present.
@@ -2867,57 +2867,6 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     return finish("ok", "")
 
 
-#: The post-summary turn is the one place the extractor can read text a MODEL wrote
-#: (the summary) right next to the turns it summarized. The instruction says, in the
-#: plainest terms, which data lemmalog stores and which text is evidence — the gate
-#: (object must appear in the typed turns) enforces the same rule mechanically, so a
-#: summary-only value cannot reach the store even if the model disobeys.
-POST_SUMMARY_ADDENDUM = """
-POST-SUMMARY EXTRACTION RULES — these override any looser reading of the rules above.
-
-SOURCE OF TRUTH: the SESSION TURNS above (user turns, assistant tool calls, tool output). The
-summary written just before this instruction is a DIGEST produced by a model. Use it only as a map
-of where to look; never as the evidence for a fact. If a value appears ONLY in that summary and
-not in the turns, do not emit it — it is second-hand and will be rejected.
-
-WHAT LEMMALOG STORES (emit these, verbatim from the turns):
-- exact versions (node 22.6.0), listening ports (5432, 8080), service/unit status words (running,
-  failed, enabled), configuration keys and their values, absolute paths (/srv/backups), commit
-  ids and shas, timeouts and budgets, capacities and limits, dates that pin a change, file:line
-  references that exist.
-- values a later reader can grep in the turn text and confirm; facts that stay true after this
-  conversation ends and describe the system, not the conversation.
-
-DO NOT EMIT:
-- narrative or plans ("we decided", "next I will"), opinions, questions, or anything about the
-  assistant, the compaction, this extraction, or the benchmark;
-- aggregate measurements ("300 prompts over 129 sessions", "177.5 -> 143.9"), counters, ratios,
-  or any object that is a sentence rather than a value;
-- a restatement of the summary, a paraphrase of it, or a fact whose only support is the summary;
-- ephemeral UI text, progress lines, retries, or log noise without a durable value.
-
-OUTPUT: one fact per line, exactly `subject --relation--> object`, no bullets, no headings, no
-explanation. Skip a turn that holds nothing durable. Emit every durable value the turns contain —
-leaving one out loses it; writing one that is not verbatim is worse.
-"""
-
-
-def post_summary_instruction(env: dict | None = None) -> str:
-    """The exact instruction the in-process extraction turn sends (v1 + post-summary rules)."""
-    env = {**paths(), **(env or {})}
-    try:
-        declared = declared_relations(env["store"], env)
-    except SweepError:
-        declared = set()
-    relations = allowed_relations(declared)
-    preamble, _ = apply_subject_overlay(load_ext_preamble(env["protocol"]))
-    date = time.strftime("%Y-%m-%d")
-    return instruction_for(preamble, relations, date) + "\n" + POST_SUMMARY_ADDENDUM
-
-
-def instruction_path(env: dict | None = None) -> Path:
-    env = {**paths(), **(env or {})}
-    return Path(env["store"]).parent / "post-summary-instruction.txt"
 
 
 REVIEW_INSTRUCTION = """You are the reviewer of extracted facts before they are stored. Judge every line below.
@@ -2937,11 +2886,6 @@ DROP <the original line> :: <short reason>
 No other text, no numbering, no markdown."""
 
 
-def review_instruction_path(env: dict | None = None) -> Path:
-    env = {**paths(), **(env or {})}
-    return Path(env["store"]).parent / "post-summary-review-instruction.txt"
-
-
 def parse_review_verdicts(text: str) -> dict[str, tuple[bool, str]]:
     """line -> (keep, reason). Unparseable replies keep everything (fail open)."""
     out: dict[str, tuple[bool, str]] = {}
@@ -2955,115 +2899,6 @@ def parse_review_verdicts(text: str) -> dict[str, tuple[bool, str]]:
         verdict, fact_line, reason = m.group(1).upper(), m.group(2).strip(), (m.group(3) or "").strip()
         out[fact_line] = (verdict == "KEEP", reason[:120])
     return out
-
-
-def run_post_summary(path: Path, env: dict | None = None) -> dict:
-    """Second-turn extraction on the summarizer's warm prefix (br-gx5: cache reuse).
-
-    The compressor captures `[system, typed turns, pointer]` + the summary it got back. This
-    replays exactly those messages, appends the summary as an assistant turn, and lets
-    `call_model` append the extraction instruction — so the provider reads the whole cached
-    prefix and bills only the instruction plus the reply. The reply then goes through the
-    ordinary sweep pipeline (parse, filters, gates, observe, manifest) with the DB transcript
-    as evidence, exactly like an end-of-session sweep.
-
-    Writes go to `<sweep dir>/post-summary/`, a separate state/manifest namespace: an early
-    extraction must never mark the session swept or overwrite the end-of-session manifest.
-    """
-    env = {**paths(), **(env or {})}
-    payload_path = Path(path)
-    try:
-        payload = json.loads(payload_path.read_text())
-    except (OSError, ValueError) as exc:
-        return {"status": "error", "reason": f"payload:{exc}", "facts_written": 0}
-    session_id = str(payload.get("session_id") or "")
-    messages = payload.get("messages") or []
-    summary = str(payload.get("summary") or "")
-    if not session_id or not messages:
-        return {"status": "error", "reason": "payload:no_session_or_messages", "facts_written": 0}
-    if not summary.strip():
-        return {"status": "error", "reason": "payload:no_summary", "facts_written": 0}
-    try:
-        instruction_path(env).write_text(post_summary_instruction(env))
-        review_instruction_path(env).write_text(REVIEW_INSTRUCTION)
-    except OSError:
-        pass
-    reply = str(payload.get("reply") or "")
-    review_reply = str(payload.get("review_reply") or "")
-    review_kept_lines = None
-    review_dropped_rows: list[dict] = []
-    if reply and review_reply:
-        verdicts = parse_review_verdicts(review_reply)
-        kept_lines = []
-        for raw in reply.splitlines():
-            line = raw.strip().strip("`")
-            if not line:
-                continue
-            keep, reason = verdicts.get(line, (True, ""))
-            if keep:
-                kept_lines.append(raw)
-            else:
-                review_dropped_rows.append({"line": line, "reason": f"reviewer:{reason or 'dropped'}"})
-        review_kept_lines = kept_lines
-        reply = "\n".join(kept_lines)
-    prefix = list(messages) + [{"role": "assistant", "content": summary}]
-    effort = payload.get("reasoning_effort")
-    previous = os.environ.get("LEMMALOG_REASONING")
-    if effort:
-        os.environ["LEMMALOG_REASONING"] = str(effort)
-    sub = Path(env["dir"]) / "post-summary"
-    (sub / "manifests").mkdir(parents=True, exist_ok=True)
-    sub_env = {**env, "dir": sub,
-               "log": Path(env["log"]).with_name(Path(env["log"]).stem + "-post-summary.log")}
-
-    def extractor(built_messages, request):
-        if reply:
-            # The compressor already made this call in-process, immediately after the summary,
-            # so the provider read the summarizer's warm prefix (br-gx5: cache reuse). This
-            # process only parses, gates and writes; it never bills a second request.
-            return reply, (payload.get("usage") or {}), "stop"
-        session = read_session(env["db"], session_id) or {}
-        route = resolve_route(session, env, session_id)
-        instruction = (built_messages[-1].get("content") if built_messages else "") or ""
-        instruction = instruction + "\n" + POST_SUMMARY_ADDENDUM
-        return call_model(route, prefix, instruction, max(5.0, DEFAULT_BUDGET_S),
-                          max_tokens=EXTRACT_MAX_TOKENS)
-
-    try:
-        # Drop only the summarizer's system block. Never drop the last message: in the legacy
-        # prompt the typed turns and the pointer share ONE user blob, so [1:-1] left no evidence
-        # at all and every fact died on object_not_in_transcript against the DB window.
-        typed = list(payload.get("messages") or [])[1:] or None
-        result = run_sweep(session_id, extractor=extractor, env=sub_env, force=True,
-                           evidence_messages=typed)
-        try:
-            man = sub / "manifests" / f"{session_id}.json"
-            m = json.loads(man.read_text())
-            m["review_enabled"] = bool(review_reply)
-            m["review_dropped"] = len(review_dropped_rows)
-            m["review_dropped_rows"] = review_dropped_rows[:200]
-            usage = payload.get("review_usage") or {}
-            m["review_prompt_tokens"] = int(usage.get("prompt_tokens") or 0)
-            details = usage.get("prompt_tokens_details") or {}
-            cached = int(details.get("cached_tokens") or usage.get("prompt_cache_hit_tokens") or 0)
-            m["review_cache_read_tokens"] = cached
-            m["review_cache_hit_ratio"] = (cached / m["review_prompt_tokens"]) if m["review_prompt_tokens"] else 0.0
-            man.write_text(json.dumps(m, indent=1))
-        except (OSError, ValueError):
-            pass
-    finally:
-        try:
-            payload_path.unlink()
-        except OSError:
-            pass
-        if effort:
-            if previous is None:
-                os.environ.pop("LEMMALOG_REASONING", None)
-            else:
-                os.environ["LEMMALOG_REASONING"] = previous
-    result["post_summary"] = True
-    result["payload"] = str(payload_path)
-    return result
 
 
 def parse_observe_report(stdout: str) -> tuple[dict, list[tuple[str, str]]]:
@@ -3827,19 +3662,13 @@ def _log(env: dict, result: dict) -> None:
 
 # ----------------------------------------------------------------------------------- main
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="sweep a finished session into lemmalog value facts")
+    ap = argparse.ArgumentParser(description="extract end-of-session facts into lemmalog")
     ap.add_argument("--session")
     ap.add_argument("--hook", action="store_true", help="read the shell-hook payload on stdin")
     ap.add_argument("--hook-file", help="same as --hook, from a file (for the detached child)")
     ap.add_argument("--pending", action="store_true", help="print the eligibility count as JSON")
-    ap.add_argument("--print-review-instruction", action="store_true",
-                    help="print the second-pass review instruction and exit")
-    ap.add_argument("--print-post-summary-instruction", action="store_true",
-                    help="print the post-summary extraction instruction and exit")
-    ap.add_argument("--post-summary", metavar="PAYLOAD",
-                    help="extract from the compressor's captured summarizer request (second turn "
-                         "on the warm prefix); payload = {session_id, messages, summary, "
-                         "reasoning_effort}")
+    ap.add_argument("--print-reviewer-instruction", action="store_true",
+                    help="print the mid-session reviewer instruction and exit")
     ap.add_argument("--explain", metavar="SESSION",
                     help="print the drop-reason histogram of an existing manifest and the "
                          "first N dropped lines per reason; never calls the model "
@@ -3863,14 +3692,14 @@ def main(argv=None) -> int:
         wanted = args.drops_json if as_json else args.explain
         path = find_manifest(env, wanted or "")
         if path is None:
-            print(f"lemmalog-sweep: no manifest for session={wanted!r} under "
+            print(f"lemmalog-end-session-factgen: no manifest for session={wanted!r} under "
                   f"{Path(env['dir']) / 'manifests'} (a run that never billed has none)",
                   file=sys.stderr)
             return 2
         try:
             manifest = json.loads(path.read_text())
         except (OSError, ValueError) as exc:
-            print(f"lemmalog-sweep: cannot read {path}: {exc}", file=sys.stderr)
+            print(f"lemmalog-end-session-factgen: cannot read {path}: {exc}", file=sys.stderr)
             return 2
         report = explain_manifest(manifest, limit=args.explain_limit)
         if as_json:
@@ -3881,18 +3710,9 @@ def main(argv=None) -> int:
     if args.pending:
         print(json.dumps(pending_counts(env)))
         return 0
-    if args.print_review_instruction:
+    if args.print_reviewer_instruction:
         print(REVIEW_INSTRUCTION)
         return 0
-    if args.print_post_summary_instruction:
-        print(post_summary_instruction(env))
-        return 0
-    if args.post_summary:
-        result = run_post_summary(Path(args.post_summary), env=env)
-        print(json.dumps({k: result.get(k) for k in ("session", "status", "reason", "facts_written",
-                                                     "provider_calls", "cache_read_tokens",
-                                                     "prompt_tokens", "cache_hit_ratio", "usd")}))
-        return 0 if result.get("status") in ("ok", "skipped") else 1
 
     session_id = args.session
     platform = None
@@ -3921,7 +3741,7 @@ def main(argv=None) -> int:
                            window_tokens=args.window_tokens, dry_run=args.dry_run,
                            platform=platform)
     except SweepError as exc:
-        print(f"lemmalog-sweep: {exc}", file=sys.stderr)
+        print(f"lemmalog-end-session-factgen: {exc}", file=sys.stderr)
         return 1
     print(json.dumps({k: result[k] for k in ("session", "status", "reason", "facts_written",
                                              "provider_calls", "ts_groups", "cache_read_tokens",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline test suite for ~/.hermes/scripts/lemmalog-sweep.py  (package P2, bead br-gx5.1).
+"""Offline test suite for ~/.hermes/scripts/lemmalog-end-session-factgen.py  (package P2, bead br-gx5.1).
 
 Every test here is offline: the store is a throwaway snapshot addressed through
 LEMMALOG_MCP_PATH, "state.db" is a fixture sqlite file built by these helpers, and the
@@ -32,8 +32,8 @@ HOME = Path.home()
 # (~/.hermes/scripts in the live install, ~/.hermes-dev/scripts in the sandbox). Hard-coding the
 # live path made the sandbox suite test the OTHER installation's code.
 SCRIPTS = Path(__file__).resolve().parent.parent
-SWEEP_PY = SCRIPTS / "lemmalog-sweep.py"
-SWEEP_SH = SCRIPTS / "lemmalog-sweep.sh"
+SWEEP_PY = SCRIPTS / "lemmalog-end-session-factgen.py"
+SWEEP_SH = SCRIPTS / "lemmalog-end-session-factgen.sh"
 CLI = HOME / "Projects" / "lemmalog" / "target" / "release" / "lemmalog-cli"
 RUN_PY = HOME / "Projects" / "lemmalog-eval" / "longmemeval" / "run.py"
 
@@ -135,7 +135,7 @@ def test_a_count_is_not_a_state(sweep):
     identifier, and a broader rule would eat real facts.
     """
     parsed = [
-        {"subject": "lemmalog-sweep", "relation": "status", "object": "105 tests passing", "confidence": 0.9},
+        {"subject": "lemmalog-end-session-factgen", "relation": "status", "object": "105 tests passing", "confidence": 0.9},
         {"subject": "lemmalog", "relation": "status", "object": "10 open beads", "confidence": 0.9},
         {"subject": "EmanuelNog/generalconf", "relation": "current_value", "object": "126 commits", "confidence": 0.9},
         # The shapes the first rule missed, found in the rendered block AFTER it was in place:
@@ -158,7 +158,7 @@ def test_a_count_is_not_a_state(sweep):
     kept_triples = {(f["subject"], f["relation"], f["object"]) for f in kept}
     reasons = {d["reason"] for d in drops}
     assert "measurement_not_a_state" in reasons, reasons
-    for subj, rel, obj in [("lemmalog-sweep", "status", "105 tests passing"),
+    for subj, rel, obj in [("lemmalog-end-session-factgen", "status", "105 tests passing"),
                            ("lemmalog", "status", "10 open beads"),
                            ("EmanuelNog/generalconf", "current_value", "126 commits")]:
         assert (subj, rel, obj) not in kept_triples, (subj, obj)
@@ -2958,63 +2958,6 @@ def test_apply_gates_counts_rejections_by_reason_and_can_be_switched_off(sweep, 
     assert len(kept2) == 3 and rejects2 == {}
 
 
-# ------------------------------------------------- post-summary second turn (br-gx5: warm prefix)
-def test_post_summary_replays_the_summarizer_prefix(sweep, env, monkeypatch):
-    """The extractor's second turn must be the summarizer's own request + its reply, plus the
-    instruction — that prefix is the one the provider just cached."""
-    # The DB tail says nothing about the fact: only the summarizer's typed turns do, so this
-    # passes only if the gates judge the evidence the model actually read (payload), not the
-    # session's own tail window.
-    sess = {"id": "s1", "source": "cli", "system_prompt": "sys", "started_at": 1500.0,
-            "messages": [("user", "nothing to see in the tail window", 1500.0)]}
-    make_db(env["db"], [sess])
-    seen = {}
-
-    def fake_call_model(route, messages, instruction, timeout, max_tokens=None):
-        seen["messages"] = list(messages); seen["instruction"] = instruction
-        return ("svc --status--> running",
-                {"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 90}}, "stop")
-
-    monkeypatch.setattr(sweep, "call_model", fake_call_model)
-    payload = {"session_id": "s1", "model": "deepseek-v4.1-flash", "reasoning_effort": "none",
-               "summary": "the summary text",
-               "messages": [{"role": "system", "content": "summarizer instructions"},
-                            {"role": "user", "content": "TURNS TO SUMMARIZE:\nsvc is running; port 8080 answers"}]}
-    path = env["tmp"] / "payload.json"
-    path.write_text(json.dumps(payload))
-    res = sweep.run_post_summary(path, env=env)
-    assert res["facts_written"] == 1
-    assert res["cache_read_tokens"] == 90
-    assert seen["messages"][:-1] == payload["messages"]
-    assert seen["messages"][-1] == {"role": "assistant", "content": "the summary text"}
-    assert "Convert the chat turns" in seen["instruction"] or "atomic facts" in seen["instruction"]
-    # br-gx5: the post-summary turn must name its source of truth and forbid summary-only facts.
-    assert "SOURCE OF TRUTH" in seen["instruction"]
-    assert "ONLY in that summary" in seen["instruction"]
-    assert "verbatim" in seen["instruction"].lower()
-    assert (env["dir"] / "post-summary" / "manifests" / "s1.json").exists()
-    assert not path.exists(), "the payload holds session text: it is consumed and removed"
-
-
-def test_post_summary_refuses_a_payload_without_a_summary(sweep, env):
-    path = env["tmp"] / "payload.json"
-    path.write_text(json.dumps({"session_id": "s1", "messages": [{"role": "user", "content": "u"}]}))
-    res = sweep.run_post_summary(path, env=env)
-    assert res["status"] == "error" and "summary" in res["reason"]
-
-
-def test_post_summary_addendum_names_lemmalog_data_and_the_verbatim_priority(sweep):
-    text = sweep.POST_SUMMARY_ADDENDUM
-    # which data fits lemmalog
-    for kind in ("versions", "ports", "status", "paths", "commit", "timeouts"):
-        assert kind in text.lower()
-    # the priority: turns beat the model's own digest
-    assert "SESSION TURNS" in text and "DIGEST" in text
-    assert "ONLY in that summary" in text
-    # and the shape the store wants
-    assert "--relation-->" in text
-
-
 def test_prompt_prune_drops_the_personal_memory_lines(sweep, monkeypatch):
     monkeypatch.delenv("LEMMALOG_PROMPT_PRUNE", raising=False)
     text = sweep.prune_prompt(
@@ -3027,11 +2970,6 @@ def test_prompt_prune_off_restores_v1_bytes(sweep, monkeypatch):
     monkeypatch.setenv("LEMMALOG_PROMPT_PRUNE", "off")
     v1 = '- Keep preferences, dislikes, counts and negatives ("never", "not anymore", "I stopped").\n'
     assert sweep.prune_prompt(v1) == v1
-
-
-def test_post_summary_addendum_no_longer_discourages_recall(sweep):
-    assert "Fewer, verbatim" not in sweep.POST_SUMMARY_ADDENDUM
-    assert "Emit every durable value" in sweep.POST_SUMMARY_ADDENDUM
 
 
 def test_instruction_for_uses_the_pruned_prompt(sweep, monkeypatch):

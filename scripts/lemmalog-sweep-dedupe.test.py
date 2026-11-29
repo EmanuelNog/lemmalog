@@ -1,5 +1,5 @@
 import importlib.util, pathlib
-spec = importlib.util.spec_from_file_location("sweep", pathlib.Path(__file__).with_name("lemmalog-sweep.py"))
+spec = importlib.util.spec_from_file_location("sweep", pathlib.Path(__file__).with_name("lemmalog-end-session-factgen.py"))
 sw = importlib.util.module_from_spec(spec); spec.loader.exec_module(sw)
 
 def fact(s, r, o):
