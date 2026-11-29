@@ -2909,13 +2909,18 @@ def test_status_slot_rejects_a_clock_time_and_a_kill_sentence(sweep, gates_on):
 
 
 def test_status_slot_accepts_a_declarative_state_and_refuses_a_probe_reading(sweep, gates_on):
-    # br-gx5.134.27: a declarative state persists; "running"/"ok" is a liveness probe
-    for obj in ("failed", "never ran", "configured"):
+    # br-gx5.134.27: a declarative state persists; "running"/"ok" is a liveness probe.
+    for obj in ("failed", "never ran", "configured", "closed", "deleted", "in_progress"):
         fact = {"subject": "bu-chrome.service", "relation": "status", "object": obj, "line": "x"}
         assert sweep.gate_fact(fact, _msgs(f"it is {obj}")) == "", obj
     for obj in ("running", "ok", "down"):
         fact = {"subject": "bu-chrome.service", "relation": "status", "object": obj, "line": "x"}
         assert sweep.gate_fact(fact, _msgs(f"it is {obj}")) == "gate:shape:status", obj
+    # audited 2026-11-29 (br-gx5.143.24): <=3 words is not enough - the open half of the rule
+    # admitted paths, identifiers and check results on real data, so a status must name a state
+    for obj in ("/srv/token-manager", "provider/model", "all checks passed", "committed and pushed"):
+        fact = {"subject": "svc", "relation": "status", "object": obj, "line": "x"}
+        assert sweep.gate_fact(fact, _msgs(f"saw {obj}")) == "gate:shape:status", obj
 
 
 def test_version_slot_accepts_semver_commit_and_date_and_rejects_prose(sweep, gates_on):

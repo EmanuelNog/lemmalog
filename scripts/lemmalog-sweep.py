@@ -1091,6 +1091,22 @@ STATUS_WORDS = frozenset({
     "ready", "blocked", "open", "closed", "passing", "green", "red", "never", "ran", "restarted",
 })
 
+#: br-gx5.134.27 item 2, audited 2026-11-29 (br-gx5.143.24): the accepted half of the status
+#: rule is a CLOSED set of declarative states. The open "any other <=3-word state" version
+#: measured 237 keeps of 281 live status facts - 130 more than the old rule, and the sample was
+#: paths, identifiers and check results ("/srv/token-manager", "all checks passed", "committed and
+#: pushed", "provider/model"), not states. The closed set keeps 124/281, all declarative.
+STATUS_STATE_WORDS = frozenset(
+    (STATUS_WORDS - LIVENESS_WORDS - STATUS_SENTENCE_WORDS)
+    | {
+        "deleted", "fixed", "configured", "unset", "local", "not_found", "deferred",
+        "in_progress", "merged", "pending", "done", "complete", "available", "missing",
+        "unknown", "deprecated", "superseded", "archived", "paused", "migrated", "revoked",
+        "staged",
+    }
+)
+
+
 SHAPED = frozenset(name for name, _ in _OBJECT_SHAPES)
 
 
@@ -1189,7 +1205,12 @@ def relation_shape_problem(relation: str, obj: str) -> str:
             return "shape"          # a clock reading
         if any(re.fullmatch(r"0?\d{3,4}", w) for w in low):
             return "shape"          # a file mode / device line
-        return "" if len(words) <= 3 else "shape"
+        if len(words) > 3:
+            return "shape"          # a sentence, not a state
+        # Audited 2026-11-29 (br-gx5.143.24): accepting ANY other <=3-word value admitted paths,
+        # identifiers and check results on real data (130 of 281 live status facts, sample in the
+        # bead). A status must NAME a state, so the accepted half stays a closed set.
+        return "" if low & STATUS_STATE_WORDS else "shape"
     if relation == "current_value":
         # A current value is one concrete token (path, url, port, date, number, budget). An
         # aggregate phrase is a summary of output, not a value the store can supersede.
