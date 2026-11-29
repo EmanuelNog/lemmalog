@@ -69,6 +69,9 @@ FACTS_PER_SESSION_MAX = 25
 GROWTH_WINDOW_SECONDS = 6 * 86400          # "over a week", allowing one missed day
 GROWTH_RATIO_MAX = 0.50                    # +50%
 GROWTH_BYTES_MIN = 1 << 20                 # and at least 1 MiB, so a 2 KB store cannot trip it
+GROWTH_DROP_RATIO = 0.50                   # a sample this much smaller than its predecessor
+GROWTH_DROP_MIN = 1 << 20                  # by at least this many bytes = a REPLACED store
+STORE_MISSING_WARN_SECONDS = 2 * 86400     # a zero-byte sample younger than this is an incident
 
 
 # ---------------------------------------------------------------- parsing
@@ -138,6 +141,10 @@ def read_protocol(path):
 _SECRET_PATTERNS = [
     re.compile(r"^(sk|rk|pk)_(live|test)_[A-Za-z0-9]{8,}$"),          # stripe-style
     re.compile(r"^sk-[A-Za-z0-9_\-]{16,}$"),                          # openai-style
+    # Separator-less provider token (`sk` + 24+ alnum, no hyphen/underscore). The older
+    # patterns all require the separator, so the synthetic key in the plugin's redaction test
+    # (`sk` + 32 lowercase) survived. Measured 2026-11-26: 0 matches among 3,781 live edges.
+    re.compile(r"^(?:sk|rk|pk)[A-Za-z0-9]{24,}$"),
     re.compile(r"^gh[pousr]_[A-Za-z0-9]{20,}$"),                      # github PAT
     re.compile(r"^github_pat_[A-Za-z0-9_]{20,}$"),
     re.compile(r"^glpat-[A-Za-z0-9_\-]{16,}$"),                       # gitlab PAT
@@ -169,8 +176,6 @@ _HEX_ONLY = re.compile(r"^[A-Fa-f0-9]+$")
 #: Relations whose object IS a hex digest of a known width. The relation is the noun that makes
 #: pure hex a fact: `artifact --sha--> <40 hex>` is legitimate, `<64 hex> --status-->` is not.
 #: Mirrored in src/agent.rs (HEX_DIGEST_RELATIONS) and pinned by tests/secret_corpus.tsv.
-#: Only widths the store can HOLD: the object cap is 60 bytes, so sha256(64)/container_id(64)
-#: were removed 2026-11-29 (br-gx5.146) - they allowed a shape the write path refuses first.
 _HEX_LEN_BY_RELATION = {"sha": 40, "md5": 32}
 
 
@@ -516,6 +521,32 @@ def save_ledger(path, ledger):
     os.replace(tmp, path)
 
 
+def current_epoch(observations):
+    """The observations that belong to the store's CURRENT epoch, oldest first.
+
+    The snapshot is rewritten whole (atomic rename) and REPLACED by the daily import and by
+    `restore`, so a sample can be a fraction of its predecessor with nothing shrinking: that is
+    a new store, not a shrinking one. Measured 2026-11-28 (the WARN this fixes): the ledger held
+    27 KiB for 11-19, 15.9 MB for 11-21, 4 KiB for 11-22, ~18.9 MB for 11-23..25 and 0 for 11-26..27,
+    so comparing today's 19.5 MB against the oldest sample older than the window reported a
+    bootstrap as "+72438% growth" while the store had been flat for five days.
+
+    A sample with bytes<=0 (or store_missing) is not a size at all and never enters the series;
+    it is reported separately, because a sweep that ran against an absent path is an incident.
+    """
+    sized = [o for o in observations
+             if isinstance(o.get("bytes"), int) and o["bytes"] > 0 and not o.get("store_missing")]
+    if not sized:
+        return []
+    start = 0
+    for i in range(1, len(sized)):
+        prev = sized[i - 1]["bytes"]
+        drop = prev - sized[i]["bytes"]
+        if prev > 0 and drop >= GROWTH_DROP_MIN and drop / prev >= GROWTH_DROP_RATIO:
+            start = i
+    return sized[start:]
+
+
 def cmd_liveness(state_path, ledger_path, verbose=False, as_json=False, write=True):
     """Three liveness checks over the sweep's state.json.
 
@@ -594,19 +625,41 @@ def cmd_liveness(state_path, ledger_path, verbose=False, as_json=False, write=Tr
         else:
             notes.append(f"facts/session={ratio:.1f} ({basis})")
 
-    # 3. snapshot growth over a week ----------------------------------------
+    # 3. snapshot growth inside the store's CURRENT epoch --------------------
+    # br-gx5.38: measured against the start of the epoch, never across a replacement - a store
+    # that is rebuilt or restored goes from a few KiB to its whole size, which is a bootstrap,
+    # and a sweep that ran with an absent store path wrote bytes=0, which is not a size either.
     size_now = st.get("bytes") if st else None
-    if size_now is not None:
-        old = next((o for o in obs if now - _as_epoch(o["ts"]) >= GROWTH_WINDOW_SECONDS
-                    and isinstance(o.get("bytes"), int)), None)
+    missing = [o for o in obs if o.get("store_missing") or o.get("bytes") == 0]
+    youngest_missing = _as_epoch(missing[-1]["ts"]) if missing else None
+    if isinstance(size_now, int) and size_now <= 0:
+        warnings.append(f"the store was missing at the last sweep (bytes={size_now} in "
+                        f"state.json) - a sweep ran against a path that does not exist")
+    elif isinstance(size_now, int) and youngest_missing is not None \
+            and now - youngest_missing < STORE_MISSING_WARN_SECONDS:
+        warnings.append(
+            f"the store was missing at {time.strftime('%Y-%m-%d %H:%M', time.localtime(youngest_missing))}"
+            f" - a sweep ran against a path that does not exist")
+    if isinstance(size_now, int) and size_now > 0:
+        epoch = current_epoch(obs)
+        old = next((o for o in epoch if now - _as_epoch(o["ts"]) >= GROWTH_WINDOW_SECONDS), None)
         if old is None:
-            notes.append(f"snapshot growth unverified: no {GROWTH_WINDOW_SECONDS // 86400}d "
-                         f"observation yet (bytes={size_now})")
+            birth = _as_epoch(epoch[0]["ts"]) if epoch else None
+            age = f", store replaced {1 + (now - birth) / 86400.0:.1f} days ago" if birth else ""
+            notes.append(f"snapshot growth unverified: current epoch is younger than "
+                         f"{GROWTH_WINDOW_SECONDS // 86400}d{age} (bytes={size_now})")
         else:
             was = old["bytes"]
             span = (now - _as_epoch(old["ts"])) / 86400.0
             grow = size_now - was
-            if was > 0 and grow > GROWTH_BYTES_MIN and grow / was > GROWTH_RATIO_MAX:
+            if was < GROWTH_BYTES_MIN:
+                # A near-empty store (the 4 KiB skeleton an atomic rename leaves behind) has no
+                # meaningful percentage: filling it is a bootstrap. Measured 2026-11-28: a 27 KiB
+                # baseline produced "+72438%" for a store flat at 18.9 MB for five days.
+                notes.append(f"snapshot growth unverified: the only sample older than "
+                             f"{GROWTH_WINDOW_SECONDS // 86400}d in this epoch is {was} bytes, "
+                             f"too small to judge a ratio (now {size_now})")
+            elif grow > GROWTH_BYTES_MIN and grow / was > GROWTH_RATIO_MAX:
                 warnings.append(
                     f"snapshot grew {was / 1048576:.1f} MB -> {size_now / 1048576:.1f} MB "
                     f"(+{100.0 * grow / was:.0f}%) in {span:.1f} days")
@@ -617,14 +670,21 @@ def cmd_liveness(state_path, ledger_path, verbose=False, as_json=False, write=Tr
     if write and st and not st.get("_malformed"):
         last = _as_epoch(obs[-1]["ts"]) if obs else None
         if last is None or now - last >= 3600:
-            obs.append({
+            sample = {
                 "ts": int(now),
                 "pending": st.get("pending"),
                 "eligible": st.get("eligible"),
                 "facts_total": st.get("facts_total"),
                 "sessions_total": st.get("sessions_total"),
-                "bytes": st.get("bytes"),
-            })
+            }
+            # A zero here means the file was not there at that sweep - a placeholder, not a
+            # size. Recording it as bytes=0 is what let the growth rule read a missing store as
+            # a 19.5 MB jump, and it hid two real missing-store sweeps (11-26, 11-27).
+            if isinstance(st.get("bytes"), int) and st["bytes"] > 0:
+                sample["bytes"] = st["bytes"]
+            else:
+                sample["store_missing"] = True
+            obs.append(sample)
         ledger["observations"] = [o for o in obs if now - _as_epoch(o["ts"]) <= 30 * 86400][-500:]
         try:
             save_ledger(ledger_path, ledger)
