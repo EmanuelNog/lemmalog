@@ -1126,6 +1126,21 @@ def dedupe_kept(kept: list[dict]) -> tuple[list[dict], list[dict]]:
     return out, dups
 
 
+def _object_norm():
+    """The sibling normalizer, loaded by path so a test import cannot miss it."""
+    global _OBJ_NORM
+    if _OBJ_NORM is None:
+        import importlib.util
+        path = Path(__file__).with_name("object_norm.py")
+        spec = importlib.util.spec_from_file_location("_object_norm", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load the shared object normalizer from {path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _OBJ_NORM = mod
+    return _OBJ_NORM
+
+
 def object_in_transcript(obj: str, messages: list[dict]) -> bool:
     """Is this object present in the session text, under the SHARED normalization?
 
@@ -1136,10 +1151,10 @@ def object_in_transcript(obj: str, messages: list[dict]) -> bool:
     """
     if not obj or not messages:
         return False
-    import object_norm  # sibling module, deployed beside this script
+    norm = _object_norm()
     for msg in messages:
         content = msg.get("content")
-        if isinstance(content, str) and object_norm.line_has_object(obj, content):
+        if isinstance(content, str) and norm.line_has_object(obj, content):
             return True
     return False
 
@@ -1238,6 +1253,7 @@ def open_edges(store: Path, env: dict) -> dict[tuple[str, str], list[tuple[str, 
 #: of 15 credential classes and refused every full sha; facts-lib is imported instead (the same
 #: importlib idiom the block uses), so there is exactly one Python definition of the rule.
 _FACTS_LIB = None
+_OBJ_NORM = None
 
 
 def _facts_lib():
