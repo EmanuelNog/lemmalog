@@ -2908,10 +2908,14 @@ def test_status_slot_rejects_a_clock_time_and_a_kill_sentence(sweep, gates_on):
         assert sweep.gate_fact(fact, _msgs(f"text containing {obj}")) == "gate:shape:status"
 
 
-def test_status_slot_accepts_a_status_word(sweep, gates_on):
-    for obj in ("running", "failed", "never ran"):
+def test_status_slot_accepts_a_declarative_state_and_refuses_a_probe_reading(sweep, gates_on):
+    # br-gx5.134.27: a declarative state persists; "running"/"ok" is a liveness probe
+    for obj in ("failed", "never ran", "configured"):
         fact = {"subject": "bu-chrome.service", "relation": "status", "object": obj, "line": "x"}
-        assert sweep.gate_fact(fact, _msgs(f"it is {obj}")) == ""
+        assert sweep.gate_fact(fact, _msgs(f"it is {obj}")) == "", obj
+    for obj in ("running", "ok", "down"):
+        fact = {"subject": "bu-chrome.service", "relation": "status", "object": obj, "line": "x"}
+        assert sweep.gate_fact(fact, _msgs(f"it is {obj}")) == "gate:shape:status", obj
 
 
 def test_version_slot_accepts_semver_commit_and_date_and_rejects_prose(sweep, gates_on):
@@ -2936,12 +2940,12 @@ def test_current_value_slot_rejects_an_aggregate_phrase_and_accepts_a_path(sweep
 
 def test_apply_gates_counts_rejections_by_reason_and_can_be_switched_off(sweep, monkeypatch):
     facts = [
-        {"subject": "a", "relation": "status", "object": "running", "line": "1"},
+        {"subject": "a", "relation": "status", "object": "failed", "line": "1"},
         {"subject": "b", "relation": "status", "object": "13:44:07", "line": "2"},
         {"subject": "c", "relation": "value_of", "object": "not in text", "line": "3"},
     ]
     monkeypatch.setenv("LEMMALOG_GATES", "on")
-    kept, rejects, rows = sweep.apply_gates(facts, _msgs("a is running", "restart seen at 13:44:07"))
+    kept, rejects, rows = sweep.apply_gates(facts, _msgs("a is failed", "restart seen at 13:44:07"))
     assert [f["subject"] for f in kept] == ["a"]
     assert rejects == {"gate:shape:status": 1, "gate:object_not_in_transcript": 1}
     monkeypatch.setenv("LEMMALOG_GATES", "off")
@@ -3060,3 +3064,12 @@ def test_review_verdicts_parse_and_fail_open(sweep):
     assert v["a --port--> 1"] == (True, "")
     assert v["b --path--> /x"][0] is False and "not stated" in v["b --path--> /x"][1]
     assert sweep.parse_review_verdicts("no verdicts here") == {}
+
+
+def test_status_gate_keeps_declarative_states_and_refuses_probe_readings():
+    from lemmalog_sweep import relation_shape_problem as shape
+    for value in ("deleted", "fixed", "configured", "unset", "local", "not_found", "disabled"):
+        assert shape("status", value) == "", value
+    for value in ("ok", "up", "down", "running", "healthy", "degraded", "passing"):
+        assert shape("status", value) == "shape", value
+    assert shape("status", "a long aggregate of three things from the log") == "shape"

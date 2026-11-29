@@ -1070,6 +1070,21 @@ _SHAPE_RE = tuple((name, re.compile(rf"^(?:{pat})$")) for name, pat in _OBJECT_S
 
 # A status is a word, not a sentence and never a timestamp. "never ran" is a status; "13:44:07"
 # is a restart time the extractor filed under the wrong relation (measured, 51 such rows).
+#: br-gx5.134.27 item 2: a status VALUE is a state, not a probe reading. These words are
+#: liveness measurements ("is it up right now?"), so they are refused; declarative states
+#: (deleted, fixed, configured, unset, local, not_found) persist until something changes them
+#: and are kept. The closed 28-word list used to do the opposite on both counts.
+LIVENESS_WORDS = frozenset({
+    "ok", "up", "down", "running", "healthy", "degraded", "passing", "green", "red", "ready",
+    "live", "listening", "responding", "reachable", "unreachable", "alive", "dead",
+})
+
+#: br-gx5.134.27 item 2: a sentence in the status slot is an event, not a state.
+STATUS_SENTENCE_WORDS = frozenset({
+    "kill", "kills", "killed", "sigkill", "sigterm", "restart", "restarts", "restarted",
+    "start", "starts", "started", "stop", "stops", "stoppedby", "crash", "crashed",
+})
+
 STATUS_WORDS = frozenset({
     "running", "stopped", "ok", "failed", "live", "kept", "up", "down", "active", "inactive",
     "enabled", "disabled", "installed", "absent", "healthy", "degraded", "present", "removed",
@@ -1167,9 +1182,14 @@ def relation_shape_problem(relation: str, obj: str) -> str:
         return "" if shape in ("sha", "version", "date") else "shape"
     if relation == "status":
         words = [w.strip(".,;:") for w in (obj or "").split()]
-        if len(words) <= 3 and any(w.lower() in STATUS_WORDS for w in words):
-            return ""
-        return "shape"
+        low = {w.lower() for w in words}
+        if low & LIVENESS_WORDS or low & STATUS_SENTENCE_WORDS:
+            return "shape"          # a probe reading or a sentence, not a state
+        if re.fullmatch(r"\d{1,2}[:.]\d{2}(?::\d{2})?", (obj or "").strip()):
+            return "shape"          # a clock reading
+        if any(re.fullmatch(r"0?\d{3,4}", w) for w in low):
+            return "shape"          # a file mode / device line
+        return "" if len(words) <= 3 else "shape"
     if relation == "current_value":
         # A current value is one concrete token (path, url, port, date, number, budget). An
         # aggregate phrase is a summary of output, not a value the store can supersede.
