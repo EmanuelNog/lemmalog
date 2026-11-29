@@ -1090,3 +1090,28 @@ fn path_sha_and_note_stay_multi_even_when_declared_exclusive() {
         vec!["P=9090".to_string()]
     );
 }
+
+/// Regression found 2026-11-29 while auditing b25e68b (unicode single tokens).
+/// `secret_shaped` sliced `&s[4..]` before checking for the AKIA/ASIA prefix,
+/// so a 5-byte word whose 4th byte is mid-character — `café`, `ação` — panicked
+/// the whole CLI (`start byte index 4 is not a char boundary`). The validator
+/// change made those tokens reach the function; the slicing bug came from
+/// 6b0b0f0. Unit tests on `entity_token_problem` alone could not see it.
+#[test]
+fn accented_single_tokens_store_end_to_end_without_panicking() {
+    let mut m = mem("");
+    // observe_extracted is the CLI's path and the one that runs the secret
+    // gate; the plain observe() helper never called secret_shaped.
+    let (r, dropped) =
+        m.observe_extracted("café --status--> aberto\nação --status--> pendente", 100);
+    assert_eq!(r.added, 2, "both accented subjects must store: {r:?} dropped={dropped:?}");
+    m.maintain(100);
+    assert_eq!(
+        m.ask("current(\"café\", \"status\", O)").unwrap(),
+        vec!["O=aberto".to_string()]
+    );
+    assert_eq!(
+        m.ask("current(\"ação\", \"status\", O)").unwrap(),
+        vec!["O=pendente".to_string()]
+    );
+}

@@ -138,9 +138,14 @@ pub fn secret_shaped(s: &str) -> bool {
         }
     }
     for p in ["AKIA", "ASIA"] {
-        let rest = &s[p.len().min(s.len())..];
-        if s.starts_with(p) && rest.len() == 16 && rest.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
-            return true;
+        // strip_prefix BEFORE slicing: `&s[4..]` is a byte index, and a 5-byte
+        // word like `café` has it inside 'é' (bytes 3..5) — that panicked the
+        // CLI on every accented single token (found 2026-11-29 while auditing
+        // b25e68b, which made those tokens reach this function).
+        if let Some(rest) = s.strip_prefix(p) {
+            if rest.len() == 16 && rest.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+                return true;
+            }
         }
     }
     if let Some(rest) = s.strip_prefix("AIza") {
