@@ -137,6 +137,16 @@ pub fn secret_shaped(s: &str) -> bool {
             return true;
         }
     }
+    // Separator-less provider token (`sk` + 24+ alnum, no hyphen/underscore). The prefix list
+    // above only matches with the separator, so the plugin's redaction key (`sk` + lowercase)
+    // survived. Mirrors the Python export filter; measured 2026-11-26: 0 matches in 3,781 edges.
+    for p in ["sk", "rk", "pk"] {
+        if let Some(rest) = s.strip_prefix(p) {
+            if rest.len() >= 24 && rest.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return true;
+            }
+        }
+    }
     for p in ["AKIA", "ASIA"] {
         // strip_prefix BEFORE slicing: `&s[4..]` is a byte index, and a 5-byte
         // word like `café` has it inside 'é' (bytes 3..5) — that panicked the
