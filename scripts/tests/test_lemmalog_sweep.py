@@ -2958,6 +2958,13 @@ def test_apply_gates_counts_rejections_by_reason_and_can_be_switched_off(sweep, 
     assert len(kept2) == 3 and rejects2 == {}
 
 
+def test_review_instruction_refuses_self_hedged_objects(sweep):
+    """A value that carries its own hedge is a guess, not a stated value."""
+    text = sweep.REVIEW_INSTRUCTION.lower()
+    for word in ("unconfirmed", "estimate", "probably", "likely"):
+        assert word in text
+
+
 def test_prompt_prune_drops_the_personal_memory_lines(sweep, monkeypatch):
     monkeypatch.delenv("LEMMALOG_PROMPT_PRUNE", raising=False)
     text = sweep.prune_prompt(

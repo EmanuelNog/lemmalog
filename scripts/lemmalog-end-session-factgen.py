@@ -2876,6 +2876,8 @@ DROP a line when:
   a table, or from the summary instead of the turns);
 - its subject is not the thing the turns say the value belongs to;
 - the value is volatile (a pid, a start time, a row or unread count, a transient health check);
+- its object carries its own hedge or qualifier ("unconfirmed", "estimate", "probably", "likely",
+  "maybe", "TBD") — a guess is not a stated value, even when the turn says it;
 - it is a paraphrase of the summary rather than a value the turns state.
 
 KEEP a line when the session turns state that value for that subject, even if the wording differs.
