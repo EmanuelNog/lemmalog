@@ -53,6 +53,17 @@ def main() -> int:
     now = int(time.time())
     ok = True
 
+    # Every claim here is about MULTI taking precedence over an EXPLICIT
+    # declaration. A fresh store declares nothing, so without this install the
+    # probe proves nothing: at the pre-change commit `path` also showed 2 open
+    # (measured 2026-11-29), and the `port` control failed on a healthy build
+    # because nothing made it a slot.
+    r = run(env, ["rules", "--rules",
+                  'exclusive("path"). exclusive("sha"). exclusive("note"). exclusive("port").'])
+    if r.returncode != 0:
+        print("  rules install FAILED:", (r.stdout + r.stderr).strip()[:160])
+        return 1
+
     # two paths, newest last — the exact shape that evicted 171 values
     for ts, path in ((now - 3600, "/srv/a/config.yml"), (now - 60, "/home/x/papers/ANALYSIS.txt")):
         run(env, ["observe", "--ts", str(ts), "--facts", f"svcP --path--> {path}\n"])
@@ -66,6 +77,13 @@ def main() -> int:
     rows = edges(env, "svcS")
     n = open_count(rows, "sha")
     print(f"  sha:  {len(rows)} edges, {n} open  {'OK' if n == 2 else 'FAIL (expected 2)'}")
+    ok &= n == 2
+
+    for ts, note in ((now - 3600, "first note"), (now - 60, "second note")):
+        run(env, ["observe", "--ts", str(ts), "--facts", f"svcN --note--> {note}\n"])
+    rows = edges(env, "svcN")
+    n = open_count(rows, "note")
+    print(f"  note: {len(rows)} edges, {n} open  {'OK' if n == 2 else 'FAIL (expected 2)'}")
     ok &= n == 2
 
     # control: a functional slot must still supersede

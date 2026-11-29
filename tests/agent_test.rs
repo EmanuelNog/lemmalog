@@ -1042,3 +1042,51 @@ fn mistaken_close_is_reversible_and_a_deliberate_close_survives_the_next_sweep()
         .iter()
         .any(|r| r.contains("up")));
 }
+
+/// Regression, br-gx5.52. A live store declared `exclusive("path")` (and the
+/// same for `sha` and `note`), so asserting a second path CLOSED the first:
+/// 171 of 172 paths looked superseded and only the newest was answerable.
+/// The MULTI prefix list is consulted before `exclusive()`, so these three are
+/// list-shaped even against an explicit declaration — while a real slot must
+/// still supersede. The committed probe (tools/probe-multi.py) missed this
+/// because it never installed the declaration its control assumed.
+#[test]
+fn path_sha_and_note_stay_multi_even_when_declared_exclusive() {
+    let mut m = mem("exclusive(\"path\"). exclusive(\"sha\"). exclusive(\"note\"). exclusive(\"port\").");
+    // the declaration is derived by the rules pass, so it must run before the
+    // first observe - otherwise the test measures a store where nothing is
+    // declared exclusive (which is why this check needs maintain here)
+    m.maintain(1);
+    m.observe_at("svcP --path--> /srv/a/config.yml", 100);
+    m.observe_at("svcP --path--> /home/x/papers/ANALYSIS.txt", 110);
+    m.observe_at("svcS --sha--> aaaa1111", 100);
+    m.observe_at("svcS --sha--> bbbb2222", 110);
+    m.observe_at("svcN --note--> first note", 100);
+    m.observe_at("svcN --note--> second note", 110);
+    m.maintain(200);
+    assert_eq!(
+        m.ask("current(\"svcP\", \"path\", O)").unwrap().len(),
+        2,
+        "both paths stay current: a path set is not a slot"
+    );
+    assert_eq!(
+        m.ask("current(\"svcS\", \"sha\", O)").unwrap().len(),
+        2,
+        "both shas stay current"
+    );
+    assert_eq!(
+        m.ask("current(\"svcN\", \"note\", O)").unwrap().len(),
+        2,
+        "both notes stay current"
+    );
+
+    // control: a genuine slot still supersedes, declaration or not
+    assert_eq!(m.observe_at("svcQ --port--> 8080", 100).added, 1);
+    let r = m.observe_at("svcQ --port--> 9090", 110);
+    assert_eq!(r.updated, 1, "port remains a slot: {r:?}");
+    m.maintain(200);
+    assert_eq!(
+        m.ask("current(\"svcQ\", \"port\", P)").unwrap(),
+        vec!["P=9090".to_string()]
+    );
+}
