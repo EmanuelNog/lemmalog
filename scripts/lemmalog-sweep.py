@@ -1127,13 +1127,19 @@ def dedupe_kept(kept: list[dict]) -> tuple[list[dict], list[dict]]:
 
 
 def object_in_transcript(obj: str, messages: list[dict]) -> bool:
-    """Is this exact value present in the session text? Mechanical, case- and space-insensitive."""
-    want = _collapse(obj)
-    if not want:
+    """Is this object present in the session text, under the SHARED normalization?
+
+    br-gx5.134.27: literal comparison refused faithful paraphrases - `~/x` against
+    `/home/agentuser/x`, `f.py:892` against `f.py`, a punctuation-stripped value, a
+    repo-relative path inside a composed one. object_norm.line_has_object is the same
+    predicate the gold gate and the judge use, so the three cannot disagree again.
+    """
+    if not obj or not messages:
         return False
+    import object_norm  # sibling module, deployed beside this script
     for msg in messages:
         content = msg.get("content")
-        if isinstance(content, str) and want in _collapse(content):
+        if isinstance(content, str) and object_norm.line_has_object(obj, content):
             return True
     return False
 
