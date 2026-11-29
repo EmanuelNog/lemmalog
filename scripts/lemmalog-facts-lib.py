@@ -169,14 +169,16 @@ _HEX_ONLY = re.compile(r"^[A-Fa-f0-9]+$")
 #: Relations whose object IS a hex digest of a known width. The relation is the noun that makes
 #: pure hex a fact: `artifact --sha--> <40 hex>` is legitimate, `<64 hex> --status-->` is not.
 #: Mirrored in src/agent.rs (HEX_DIGEST_RELATIONS) and pinned by tests/secret_corpus.tsv.
-_HEX_LEN_BY_RELATION = {"sha": 40, "sha256": 64, "md5": 32, "container_id": 64}
+#: Only widths the store can HOLD: the object cap is 60 bytes, so sha256(64)/container_id(64)
+#: were removed 2026-11-29 (br-gx5.146) - they allowed a shape the write path refuses first.
+_HEX_LEN_BY_RELATION = {"sha": 40, "md5": 32}
 
 
 def is_secret_shaped_object(obj, relation):
     """Object policy: WHAT the object is, given the relation that carries it (br-gx5.93).
 
     A pure-hex object of 32+ chars is a credential UNLESS the relation names that exact digest
-    (sha 40, sha256 64, md5 32, container_id 64) AND the object is that many lowercase hex chars.
+    (sha 40, md5 32) AND the object is that many lowercase hex chars.
     A relation-blind "hex is never a secret" (the old note here) is what let a full fingerprint
     through; a blanket "hex is always a secret" would refuse every legitimate sha fact.
     """

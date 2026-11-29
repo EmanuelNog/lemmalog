@@ -226,8 +226,10 @@ pub fn secret_shaped(s: &str) -> bool {
 /// Relations whose object IS a hex digest of a known width — the only case where pure hex is a
 /// fact rather than a credential (br-gx5.93). Mirrors `_HEX_LEN_BY_RELATION` in
 /// lemmalog-facts-lib.py; tests/secret_corpus.tsv is read by both suites so the two cannot drift.
-pub const HEX_DIGEST_RELATIONS: [(&str, usize); 4] =
-    [("sha", 40), ("sha256", 64), ("md5", 32), ("container_id", 64)];
+/// Only widths that can actually STORE: the object cap is 60 bytes, so the 64-char
+/// `sha256`/`container_id` allowances were removed 2026-11-29 (br-gx5.146) — they named facts the
+/// write path refuses before the secret rule ever runs.
+pub const HEX_DIGEST_RELATIONS: [(&str, usize); 2] = [("sha", 40), ("md5", 32)];
 
 /// The object half of the secret rule: WHAT the object is, given the relation carrying it.
 ///
