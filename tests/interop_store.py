@@ -188,7 +188,9 @@ try:
     t, e = c.tool("lemmalog_query", goal='current("alpha", "owns", "one")')
     check("MCP: a ground goal that holds answers true", not e and t.strip() == "true", t[:60])
     t, e = c.tool("lemmalog_query", goal='current("alpha", "owns", "nope")')
-    check("MCP: a ground goal that does not hold answers false", not e and t.strip() == "false", t[:60])
+    first = t.strip().splitlines()[0].strip() if t.strip() else ""
+    check("MCP: a ground goal that does not hold answers false",
+          not e and first == "false" and "hint:" in t, t[:80])
     t, e = c.tool("lemmalog_query", goal='current("alpha", "owns", Y)')
     check("MCP: a goal with variables still returns bindings", not e and "Y=" in t, t[:60])
 finally:
@@ -197,7 +199,9 @@ finally:
 ok, out, rc = cli("query", "--goal", 'current("alpha", "owns", "one")')
 check("CLI: a ground goal that holds prints true", ok and out == "true", f"rc={rc} {out[:40]}")
 ok, out, rc = cli("query", "--goal", 'current("alpha", "owns", "nope")')
-check("CLI: a ground goal that does not hold prints false", ok and out == "false", f"rc={rc} {out[:40]}")
+first = out.splitlines()[0].strip() if out else ""
+check("CLI: a ground goal that does not hold prints false",
+      ok and first == "false" and "hint:" in out, f"rc={rc} {out[:60]}")
 ok, out, rc = cli("query", "--goal", 'current("alpha", "owns", Y)')
 check("CLI: a goal with variables still prints bindings", ok and "Y=one" in out, f"rc={rc} {out[:60]}")
 
