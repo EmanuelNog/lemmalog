@@ -2326,6 +2326,113 @@ def future_ts_problem(ts, msg_ts=None, now=None, tolerance=None) -> str | None:
 
 
 # ------------------------------------------------------------------------------ the sweep
+# ------------------------------------------------------- the shared write seam
+#: What a home without the plugin's toggles module gets: the historical default.
+DEFAULT_WRITE_POLICY = {"enabled": True, "write_mode": "assert",
+                        "min_confidence": 0.0, "writes_require_approval": False}
+
+
+def _toggles_module(env: dict | None = None):
+    """The plugin's toggles module, when this process can see it.
+
+    The plugin imports it already; the session-close hook finds the repo through the
+    home's ``plugins/lemmalog-memory`` symlink. No module is the normal case for a bare
+    checkout, and then the historical default applies.
+    """
+    if "lemmalog_toggles" in sys.modules:
+        return sys.modules["lemmalog_toggles"]
+    home = Path((env or {}).get("hermes_home") or os.environ.get("HERMES_HOME")
+                or (Path.home() / ".hermes"))
+    plugin = Path(os.environ.get("LEMMALOG_PLUGIN_DIR") or home / "plugins" / "lemmalog-memory")
+    if (plugin / "lemmalog_toggles.py").exists():
+        if str(plugin) not in sys.path:
+            sys.path.insert(0, str(plugin))
+        try:
+            import lemmalog_toggles
+            return lemmalog_toggles
+        except Exception:
+            return None
+    return None
+
+
+def write_policy(env: dict | None = None) -> dict:
+    """The write gates both factgen stages obey: enabled / write_mode / min_confidence / approval.
+
+    Single source: ``lemmalog_factgen_lib._observe_groups`` calls this too, so a home
+    configured ``off`` or ``propose`` cannot be written by one stage and refused by the
+    other. A home whose toggles cannot be read keeps the default (assert).
+    """
+    policy = dict(DEFAULT_WRITE_POLICY)
+    home = Path((env or {}).get("hermes_home") or os.environ.get("HERMES_HOME")
+                or (Path.home() / ".hermes"))
+    mod = _toggles_module(env)
+    if mod is not None:
+        try:
+            t = mod.load(home)
+            policy.update(enabled=bool(t.enabled), write_mode=str(t.write_mode),
+                          min_confidence=float(t.min_confidence),
+                          writes_require_approval=bool(t.writes_require_approval))
+        except Exception:
+            pass
+    if policy["write_mode"] not in ("off", "propose", "assert"):
+        policy["write_mode"] = "assert"
+    return policy
+
+
+def drop_below_confidence(groups: dict[int, list[dict]], minimum: float,
+                          *, confidence: float = CONFIDENCE) -> tuple[dict, list[dict]]:
+    """``(groups, dropped)`` with facts under ``minimum`` removed."""
+    if minimum <= 0:
+        return groups, []
+    kept: dict[int, list[dict]] = {}
+    dropped: list[dict] = []
+    for ts, items in groups.items():
+        for fact in items:
+            try:
+                conf = float(fact.get("confidence", confidence))
+            except (TypeError, ValueError):
+                conf = 0.0
+            if conf + 1e-9 < minimum:
+                dropped.append(fact)
+                continue
+            kept.setdefault(ts, []).append(fact)
+    return kept, dropped
+
+
+def propose_groups(env: dict, groups: dict[int, list[dict]],
+                   *, limit: int | None = None) -> int:
+    """Append one proposals.jsonl row per fact; returns the number of rows written."""
+    store = Path(env["store"])
+    path = store.parent / "curation" / "proposals.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = 0
+    ordered = sorted(groups)[:limit] if limit else sorted(groups)
+    with path.open("a", encoding="utf-8") as fh:
+        for ts in ordered:
+            for fact in groups[ts]:
+                fh.write(json.dumps({
+                    "ts": ts, "subject": fact["subject"], "relation": fact["relation"],
+                    "object": fact["object"],
+                    "confidence": fact.get("confidence", CONFIDENCE),
+                    "origin": "capture", "written_at": int(time.time()),
+                }, sort_keys=True) + "\n")
+                rows += 1
+    return rows
+
+
+def observe_batch(env: dict, ts: int, batch: list[dict]) -> tuple[bool, dict, dict, str]:
+    """One ``observe --ts`` call. Returns (ok, counts, dropped_by_line, error)."""
+    payload = "\n".join(
+        f"{f['subject']} --{f['relation']}[{float(f.get('confidence', CONFIDENCE)):.2f}]--> "
+        f"{f['object']}"
+        for f in batch)
+    proc = _cli(env, ["observe", "--ts", str(ts), "--facts", payload])
+    if proc.returncode != 0:
+        return False, {}, {}, (proc.stderr or "").strip()[:200]
+    counts, dropped = parse_observe_report(proc.stdout)
+    return True, counts, {text: why for text, why in dropped}, ""
+
+
 def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force: bool = False,
               budget: float = DEFAULT_BUDGET_S, max_input_tokens: int = MAX_INPUT_TOKENS,
               window_tokens: int = DEFAULT_WINDOW_TOKENS, dry_run: bool = False,
@@ -2425,6 +2532,9 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     result["source"], result["source_origin"] = source, origin
     if source not in ALLOWED_SOURCES:
         return finish("skipped", "source_not_allowed")
+    policy = write_policy(env)
+    if not policy["enabled"] or policy["write_mode"] == "off":
+        return finish("skipped", "capture_off")
 
     transcript = (session.get("messages") or [])
     if not transcript:
@@ -2725,9 +2835,29 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     for fact in attributed:
         groups.setdefault(fact["ts"], []).append(fact)
     result["ts_groups"] = len(groups)
+    groups, below_confidence = drop_below_confidence(groups, policy["min_confidence"])
+    for fact in below_confidence:
+        result["drops"].append({"line": fact.get("line", ""),
+                                "reason": "below_min_confidence",
+                                "subject": fact.get("subject", ""),
+                                "relation": fact.get("relation", ""),
+                                "object": fact.get("object", "")})
+        result["facts"].append(dict(fact, result="skipped",
+                                    reason="below_min_confidence",
+                                    confidence=fact.get("confidence", CONFIDENCE)))
+    if below_confidence:
+        result["below_min_confidence"] = len(below_confidence)
     if dry_run:
         result["facts"] = [dict(f, result="dry_run") for f in attributed] + refused
         return finish("dry_run", "")
+
+    if policy["write_mode"] == "propose" or policy["writes_require_approval"]:
+        count = propose_groups(env, groups)
+        result["facts"] = [dict(f, result="proposed") for items in groups.values()
+                           for f in items] + refused
+        result["facts_written"] = 0
+        result["proposed"] = count
+        return finish("ok", "propose_mode")
 
     # ---- snapshot the store, then write. The lock is held for the COPY only.
     #
@@ -2806,20 +2936,13 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
             batch.append(fact)
             per_fact.append((fact, kind, ""))
         if batch:
-            payload = "\n".join(
-                f"{f['subject']} --{f['relation']}[{f.get('confidence', CONFIDENCE):.2f}]--> "
-                f"{f['object']}"
-                for f in batch)
-            proc = _cli(env, ["observe", "--ts", str(ts), "--facts", payload])
-            if proc.returncode != 0:
+            ok, counts, dropped_by_line, error = observe_batch(env, ts, batch)
+            if not ok:
                 for fact, _kind, _ in per_fact:
-                    result["facts"].append(dict(fact, result="failed",
-                                                detail=proc.stderr.strip()[:200]))
+                    result["facts"].append(dict(fact, result="failed", detail=error))
                 return finish("error", "observe_failed")
-            counts, dropped_lines = parse_observe_report(proc.stdout)
             report = (f"added={counts['added']} updated={counts['updated']}"
                       f" noop={counts['noop']} escalations={counts['escalations']}")
-            dropped_by_line = {text: why for text, why in dropped_lines}
             rows = []
             for fact, kind, reason in per_fact:
                 row = dict(fact, confidence=fact.get("confidence", CONFIDENCE),

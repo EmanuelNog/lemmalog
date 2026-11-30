@@ -497,6 +497,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("LEMMALOG_SWEEP_DB", str(db))
     monkeypatch.setenv("LEMMALOG_SWEEP_DIR", str(home))
     monkeypatch.setenv("LEMMALOG_SWEEP_LOG", str(tmp_path / "sweep.log"))
+    # Keep the write-policy home temp: the suite must never read the live home's toggles.
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     declare(store, "port", "path", "sha", "budget", "timeout")
     return {"store": store, "db": db, "dir": home, "tmp": tmp_path}
 
@@ -3023,3 +3025,51 @@ def test_status_gate_keeps_declarative_states_and_refuses_probe_readings():
     for value in ("ok", "up", "down", "running", "healthy", "degraded", "passing"):
         assert shape("status", value) == "shape", value
     assert shape("status", "a long aggregate of three things from the log") == "shape"
+
+
+# ------------------------------------------------- shared write policy (br-as3m)
+def home_with_toggles(tmp_path, body: str) -> Path:
+    """A home whose plugin copy of the toggles module is importable, as the hook sees it."""
+    home = tmp_path / "home"
+    target = home / "plugins" / "lemmalog-memory"
+    target.mkdir(parents=True)
+    for name in ("lemmalog_toggles.py", "lemmalog_memory_provider.py",
+                 "lemmalog_factgen_lib.py"):
+        shutil.copy(HOME / "Projects" / "lemmalog-memory" / name, target / name)
+    (home / "config.yaml").write_text(
+        "memory:\n  provider: lemmalog-memory\n" + body, encoding="utf-8")
+    return home
+
+
+def test_write_mode_off_skips_before_billing(sweep, env, tmp_path):
+    """The session-close stage must obey the same gate as the mid-session stage."""
+    make_db(env["db"], [base_session()])
+    home = home_with_toggles(tmp_path, "  lemmalog_factgen_write_mode: off\n")
+    ex = FakeExtractor("svc --port--> 8080")
+    res = sweep.run_sweep("s1", extractor=ex, env={**env, "hermes_home": str(home)})
+    assert res["status"] == "skipped" and res["reason"] == "capture_off"
+    assert ex.calls == [], "capture off must not pay for an extraction"
+    assert current(env["store"]) == set()
+
+
+def test_write_mode_propose_writes_candidates_not_edges(sweep, env, tmp_path):
+    make_db(env["db"], [base_session()])
+    home = home_with_toggles(tmp_path, "  lemmalog_factgen_write_mode: propose\n")
+    res = sweep.run_sweep("s1", extractor=FakeExtractor("svc --port--> 8080"),
+                          env={**env, "hermes_home": str(home)})
+    assert res["status"] == "ok" and res["reason"] == "propose_mode"
+    assert res["facts_written"] == 0
+    assert current(env["store"]) == set()
+    rows = [json.loads(line) for line in
+            (env["store"].parent / "curation" / "proposals.jsonl").read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["object"] == "8080" and rows[0]["origin"] == "capture"
+
+
+def test_min_confidence_filters_before_the_store(sweep, env, tmp_path):
+    make_db(env["db"], [base_session()])
+    home = home_with_toggles(tmp_path, "  lemmalog_factgen_min_confidence: 0.8\n")
+    res = sweep.run_sweep("s1", extractor=FakeExtractor("svc --port[0.2]--> 8080"),
+                          env={**env, "hermes_home": str(home)})
+    assert res["facts_written"] == 0
+    assert any(d.get("reason") == "below_min_confidence" for d in res["drops"])
+
