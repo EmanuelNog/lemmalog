@@ -3073,3 +3073,27 @@ def test_min_confidence_filters_before_the_store(sweep, env, tmp_path):
     assert res["facts_written"] == 0
     assert [d.get("reason") for d in res["drops"]] == ["below_min_confidence"]
 
+
+
+def test_prune_snapshots_keeps_the_newest_and_leaves_the_rest(sweep, tmp_path):
+    """The undo copy is a full store; 112 of them (1.9 GB) accumulated in 11 days.
+
+    Retention: newest `keep` win, everything else that is a *.snap goes; state.json and
+    manifests/ are not snapshots and must survive. keep=0 disables pruning.
+    """
+    d = tmp_path / "sweeps"
+    d.mkdir()
+    for i in range(15):
+        f = d / f"local-{i:02d}.snap"
+        f.write_bytes(b"x")
+        os.utime(f, (1_000 + i, 1_000 + i))
+    (d / "state.json").write_text("{}")
+    (d / "manifests").mkdir()
+    removed = sweep.prune_snapshots(d, keep=10)
+    assert len(removed) == 5
+    assert sorted(f.name for f in d.glob("*.snap")) == [
+        f"local-{i:02d}.snap" for i in range(5, 15)
+    ]
+    assert (d / "state.json").read_text() == "{}"
+    assert (d / "manifests").is_dir()
+    assert sweep.prune_snapshots(d, keep=0) == [], "0 is the explicit off switch"

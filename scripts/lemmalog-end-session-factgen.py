@@ -34,7 +34,8 @@ WHAT IT DOES, IN ORDER
      before the snapshot: `observe --ts` SETS the store clock, so one future-dated edge
      freezes its slot until real time catches up (br-gx5.2, measured by P3).
   5. copy the store to ~/data/lemmalog/sweeps/<session>.snap before the batch (undo is a
-     file restore: `retract` cannot reopen a closed predecessor), write a JSON manifest
+     file restore: `retract` cannot reopen a closed predecessor; keep the newest 10 copies,
+     `LEMMALOG_SWEEP_SNAP_KEEP`, 0 disables), write a JSON manifest
      with a per-fact result row, append one log line, refresh sweeps/state.json.
 
 HOOK SURFACE (proved, 2026-11-19)
@@ -168,6 +169,54 @@ DEFAULT_WINDOW_TOKENS = 60_000
 # long session is windowed, never refused (br-gx5.22). A single message over the ceiling is
 # truncated head+tail to fit rather than refusing the whole session (br-gx5.31).
 MAX_INPUT_TOKENS = 400_000
+
+# The per-session undo copy is a full store (~20 MB). Keep the newest N and prune the rest at
+# the next write; 0 disables. Before this existed: 112 copies / 1.9 GB in 11 days.
+SNAP_KEEP_DEFAULT = 10
+
+
+def _snap_keep() -> int:
+    """LEMMALOG_SWEEP_SNAP_KEEP, read per call so an operator can tune it live."""
+    try:
+        raw = os.environ.get("LEMMALOG_SWEEP_SNAP_KEEP", str(SNAP_KEEP_DEFAULT)) or SNAP_KEEP_DEFAULT
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return SNAP_KEEP_DEFAULT
+
+
+def prune_snapshots(sweep_dir: Path, keep: int | None = None) -> list[str]:
+    """Delete all but the newest ``keep`` ``*.snap`` undo copies in ``sweep_dir``.
+
+    A snapshot is the pre-batch store image, restored by hand (`cp snap store`); nothing
+    reads older copies. state.json, confirmations.json, high-water.json and manifests/ are
+    not matched. Returns the removed names so the caller can log the count.
+    """
+    if keep is None:
+        keep = _snap_keep()
+    if keep == 0:
+        return []
+    if keep < 0:
+        keep = SNAP_KEEP_DEFAULT
+    try:
+        snaps = [p for p in sweep_dir.glob("*.snap") if p.is_file()]
+    except OSError:
+        return []
+
+    def mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    snaps.sort(key=lambda p: (mtime(p), p.name), reverse=True)
+    removed: list[str] = []
+    for p in snaps[keep:]:
+        try:
+            p.unlink()
+            removed.append(p.name)
+        except OSError:
+            continue
+    return removed
 # br-gx5.31: the cheapest representation a message may be cut to. The hard refusal is kept
 # only when even this floor cannot bring the window under the ceiling.
 TRUNCATE_FLOOR_CHARS = 500
@@ -2868,6 +2917,7 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     # serialized by the engine's lock (one observe per group is atomic), and ours covers
     # exactly the pre-batch image, which is the only thing a restore can rely on.
     env["dir"].mkdir(parents=True, exist_ok=True)
+    result["snapshots_pruned"] = len(prune_snapshots(env["dir"]))
     (env["dir"] / "manifests").mkdir(parents=True, exist_ok=True)
     lock = _acquire_lock(env)
     if lock is None:
@@ -3777,7 +3827,8 @@ def _log(env: dict, result: dict) -> None:
             f" calls={result.get('provider_calls', 0)} cache_read={result.get('cache_read_tokens', 0)}"
             f" prompt={result.get('prompt_tokens', 0)} usd={result.get('usd', 0.0):.6f}"
             f" dropped_roles={_roles_summary(result.get('dropped_roles'))}"
-            f" prefix_match={result.get('prefix_match')} dur={result.get('duration_s')}s\n"
+            f" prefix_match={result.get('prefix_match')} dur={result.get('duration_s')}s"
+            f" pruned={result.get('snapshots_pruned', 0)}\n"
         )
         with open(env["log"], "a", encoding="utf-8") as fh:
             fh.write(line)
