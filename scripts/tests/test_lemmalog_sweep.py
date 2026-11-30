@@ -3071,5 +3071,5 @@ def test_min_confidence_filters_before_the_store(sweep, env, tmp_path):
     res = sweep.run_sweep("s1", extractor=FakeExtractor("svc --port[0.2]--> 8080"),
                           env={**env, "hermes_home": str(home)})
     assert res["facts_written"] == 0
-    assert any(d.get("reason") == "below_min_confidence" for d in res["drops"])
+    assert [d.get("reason") for d in res["drops"]] == ["below_min_confidence"]
 

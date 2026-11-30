@@ -2844,7 +2844,8 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
                                 "object": fact.get("object", "")})
         result["facts"].append(dict(fact, result="skipped",
                                     reason="below_min_confidence",
-                                    confidence=fact.get("confidence", CONFIDENCE)))
+                                    confidence=fact.get("confidence", CONFIDENCE),
+                                    counted_drop=True))
     if below_confidence:
         result["below_min_confidence"] = len(below_confidence)
     if dry_run:
