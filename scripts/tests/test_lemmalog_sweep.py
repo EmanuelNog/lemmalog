@@ -712,7 +712,7 @@ def test_t46_source_allow_list(sweep, env, source, expected):
 # --------------------------------------------------------------------------------- T4.8
 def test_t48_failed_or_empty_extraction_writes_nothing(sweep, env):
     make_db(env["db"], [base_session()])
-    frozen = env["store"].write_bytes(b"")  # an empty but present snapshot
+    env["store"].write_bytes(b"")  # an empty but present snapshot
     before = sha(env["store"])
     res = sweep.run_sweep("s1", extractor=FakeExtractor(fail=True), env=env)
     assert res["status"] == "error"

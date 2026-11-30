@@ -2052,7 +2052,6 @@ def call_model(route: dict, messages: list[dict], instruction: str, timeout: flo
         # the rule that produced me?" — the meta-facts suggest the model was never given room.
         "reasoning_effort": os.environ.get("LEMMALOG_REASONING", "none"),
     }
-    data = json.dumps(body).encode()
     # The OpenCode edge sits behind Cloudflare: the default `Python-urllib/3.x` agent is
     # answered 403 "error code: 1010" (measured), so name ourselves.
     headers = {"Content-Type": "application/json",
