@@ -3097,3 +3097,23 @@ def test_prune_snapshots_keeps_the_newest_and_leaves_the_rest(sweep, tmp_path):
     assert (d / "state.json").read_text() == "{}"
     assert (d / "manifests").is_dir()
     assert sweep.prune_snapshots(d, keep=0) == [], "0 is the explicit off switch"
+
+
+def test_prune_pre_batch_keeps_the_newest_store_copies(sweep, tmp_path):
+    """The mid-session writer copies the store per batch as <store>.pre-batch-<epoch>.
+
+    Same leak as the sweep snapshots (9 copies / 176 MB on dev), so the same retention:
+    newest 10, unrelated files untouched, 0 disables.
+    """
+    store = tmp_path / "memory.snap"
+    store.write_text("x")
+    for i in range(15):
+        f = tmp_path / f"memory.snap.pre-batch-{1_000 + i}"
+        f.write_bytes(b"x")
+        os.utime(f, (1_000 + i, 1_000 + i))
+    (tmp_path / "unrelated.txt").write_text("keep")
+    removed = sweep.prune_pre_batch(store, keep=10)
+    assert len(removed) == 5
+    assert len(list(tmp_path.glob("memory.snap.pre-batch-*"))) == 10
+    assert (tmp_path / "unrelated.txt").read_text() == "keep"
+    assert sweep.prune_pre_batch(store, keep=0) == []

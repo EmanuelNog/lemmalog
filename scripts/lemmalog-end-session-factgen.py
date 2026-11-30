@@ -184,23 +184,12 @@ def _snap_keep() -> int:
         return SNAP_KEEP_DEFAULT
 
 
-def prune_snapshots(sweep_dir: Path, keep: int | None = None) -> list[str]:
-    """Delete all but the newest ``keep`` ``*.snap`` undo copies in ``sweep_dir``.
-
-    A snapshot is the pre-batch store image, restored by hand (`cp snap store`); nothing
-    reads older copies. state.json, confirmations.json, high-water.json and manifests/ are
-    not matched. Returns the removed names so the caller can log the count.
-    """
-    if keep is None:
-        keep = _snap_keep()
+def _prune_files(files: list[Path], keep: int) -> list[str]:
+    """Delete all but the newest ``keep`` files; returns the removed names."""
     if keep == 0:
         return []
     if keep < 0:
         keep = SNAP_KEEP_DEFAULT
-    try:
-        snaps = [p for p in sweep_dir.glob("*.snap") if p.is_file()]
-    except OSError:
-        return []
 
     def mtime(p: Path) -> float:
         try:
@@ -208,15 +197,46 @@ def prune_snapshots(sweep_dir: Path, keep: int | None = None) -> list[str]:
         except OSError:
             return 0.0
 
-    snaps.sort(key=lambda p: (mtime(p), p.name), reverse=True)
+    files.sort(key=lambda p: (mtime(p), p.name), reverse=True)
     removed: list[str] = []
-    for p in snaps[keep:]:
+    for p in files[keep:]:
         try:
             p.unlink()
             removed.append(p.name)
         except OSError:
             continue
     return removed
+
+
+def prune_snapshots(sweep_dir: Path, keep: int | None = None) -> list[str]:
+    """Delete all but the newest ``keep`` ``*.snap`` undo copies in ``sweep_dir``.
+
+    A snapshot is the pre-batch store image, restored by hand (`cp snap store`); nothing
+    reads older copies. state.json, confirmations.json, high-water.json and manifests/ are
+    not matched. Returns the removed names so the caller can log the count.
+    """
+    keep = _snap_keep() if keep is None else keep
+    try:
+        snaps = [p for p in sweep_dir.glob("*.snap") if p.is_file()]
+    except OSError:
+        return []
+    return _prune_files(snaps, keep)
+
+
+def prune_pre_batch(store: Path, keep: int | None = None) -> list[str]:
+    """Same retention for the mid-session writer's ``<store>.pre-batch-<epoch>`` copies.
+
+    ``lemmalog_factgen_lib._observe_groups`` writes one before every batch; without this it
+    accumulated 9 copies / 176 MB on the dev home in a day.
+    """
+    keep = _snap_keep() if keep is None else keep
+    try:
+        files = [p for p in store.parent.glob(f"{store.name}.pre-batch-*") if p.is_file()]
+    except OSError:
+        return []
+    return _prune_files(files, keep)
+
+
 # br-gx5.31: the cheapest representation a message may be cut to. The hard refusal is kept
 # only when even this floor cannot bring the window under the ceiling.
 TRUNCATE_FLOOR_CHARS = 500
@@ -405,7 +425,6 @@ class SweepError(RuntimeError):
     """A sweep that must write nothing."""
 
 
-# --------------------------------------------------------------------------------- paths
 def paths() -> dict:
     # SANDBOX COPY (dev): see lemmalog-block.py — never fall back to the live store.
     store = Path(os.environ.get("LEMMALOG_MCP_PATH") or ((Path(os.environ.get("HERMES_HOME") or HOME) / "lemmalog" / "memory.snap")))
