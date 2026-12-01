@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline test suite for ~/.hermes/scripts/lemmalog-end-session-factgen.py  (package P2, bead br-gx5.1).
+"""Offline test suite for ~/.hermes/scripts/lemmalog-factgen-engine.py  (package P2, bead br-gx5.1).
 
 Every test here is offline: the store is a throwaway snapshot addressed through
 LEMMALOG_MCP_PATH, "state.db" is a fixture sqlite file built by these helpers, and the
@@ -32,7 +32,7 @@ HOME = Path.home()
 # (~/.hermes/scripts in the live install, ~/.hermes-dev/scripts in the sandbox). Hard-coding the
 # live path made the sandbox suite test the OTHER installation's code.
 SCRIPTS = Path(__file__).resolve().parent.parent
-SWEEP_PY = SCRIPTS / "lemmalog-end-session-factgen.py"
+SWEEP_PY = SCRIPTS / "lemmalog-factgen-engine.py"
 SWEEP_SH = SCRIPTS / "lemmalog-end-session-factgen.sh"
 CLI = HOME / "Projects" / "lemmalog" / "target" / "release" / "lemmalog-cli"
 RUN_PY = HOME / "Projects" / "lemmalog-eval" / "longmemeval" / "run.py"

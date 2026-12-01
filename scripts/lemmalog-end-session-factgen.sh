@@ -22,13 +22,13 @@
 #   lemmalog-end-session-factgen.sh --session <id> [--force] [--dry-run] [--budget S]
 #       Run one extraction in the foreground (manual, reconcile, tests).
 #
-# Everything else is passed straight to lemmalog-end-session-factgen.py. The child writes
+# Everything else is passed straight to lemmalog-factgen-engine.py. The child writes
 # its own log line to ~/.hermes/logs/lemmalog-end-session-factgen.log and its stdout goes
 # there too when detached.
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
-PY=${LEMMALOG_SWEEP_PY:-$HERE/lemmalog-end-session-factgen.py}
+PY=${LEMMALOG_SWEEP_PY:-$HERE/lemmalog-factgen-engine.py}
 PYTHON=${LEMMALOG_SWEEP_PYTHON:-/usr/bin/python3}
 LOG=${LEMMALOG_SWEEP_LOG:-$HOME/.hermes/logs/lemmalog-end-session-factgen.log}
 SCRATCH=${TMPDIR:-$HOME/.hermes/cache/scratch}
@@ -61,5 +61,5 @@ if [ "${1:-}" = "--print-reviewer-instruction" ]; then
 fi
 
 echo "usage: $0 --hook < payload.json | --session <session-id> [flags]" >&2
-echo "       (flags are forwarded to lemmalog-end-session-factgen.py: --force --dry-run --budget S)" >&2
+echo "       (flags are forwarded to lemmalog-factgen-engine.py: --force --dry-run --budget S)" >&2
 exit 2

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""lemmalog-end-session-factgen — turn a finished session into value facts, no agent action.
+"""lemmalog-factgen-engine — the shared factgen core; `run_sweep` is the end-session entry point.
 
+The same module is imported as a library by the mid-session factgen (the lemmalog-factgen
+plugin), which uses the instruction, parser, gates and write seam without calling `run_sweep`.
 Channel C of the fact layer (growth with zero tool calls in the session). Package P2,
 beads br-gx5.1 (+ br-gx5.14 prefix-preserving call, + br-gx5.9 cost cap).
 
@@ -80,12 +82,12 @@ wait out its own 20 s timeout. The reconcile pass, the high-water mark and the
 future-timestamp refusal are P5 (`lemmalog-reconcile.py`, br-gx5.2).
 
 USAGE
-  lemmalog-end-session-factgen.py --session <id> [--force] [--dry-run] [--budget S]
+  lemmalog-factgen-engine.py --session <id> [--force] [--dry-run] [--budget S]
                     [--window-tokens N] [--max-input-tokens N]
-  lemmalog-end-session-factgen.py --hook < payload.json      (reads the shell-hook payload on stdin)
-  lemmalog-end-session-factgen.py --hook-file PATH           (same, file-backed, for the detached child)
-  lemmalog-end-session-factgen.py --pending                  (print {pending, eligible} as JSON)
-  lemmalog-end-session-factgen.py --explain <id|latest> [--explain-limit N] [--drops-json <id|latest>]
+  lemmalog-factgen-engine.py --hook < payload.json      (reads the shell-hook payload on stdin)
+  lemmalog-factgen-engine.py --hook-file PATH           (same, file-backed, for the detached child)
+  lemmalog-factgen-engine.py --pending                  (print {pending, eligible} as JSON)
+  lemmalog-factgen-engine.py --explain <id|latest> [--explain-limit N] [--drops-json <id|latest>]
                                                (reason histogram from an existing manifest;
                                                 never calls the model)
 
