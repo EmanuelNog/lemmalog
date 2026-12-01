@@ -78,6 +78,7 @@ USAGE
   lemmalog-reconcile.py [--dry-run] [--max-sessions N] [--budget S] [--deadline S]
                         [--stale-hours H] [--bootstrap-hours H] [--backfill]
                         [--oldest-first] [--session ID] [--status] [--json] [--plain]
+                        [--config-gate]
 
   exit 0: ran (or nothing to do), 1: the run stopped on an error, 2: usage.
 """
@@ -97,7 +98,20 @@ HOME = Path.home()
 
 
 SCRIPTS = HOME / ".hermes" / "scripts"
-SWEEP_PY = Path(os.environ.get("LEMMALOG_SWEEP_PY") or (SCRIPTS / "lemmalog-end-session-factgen.py"))
+# The engine was renamed from lemmalog-end-session-factgen.py to lemmalog-factgen-engine.py.
+# Keep both resolutions so a deployed box can carry either name during the move.
+def _engine_path(scripts: Path = SCRIPTS) -> Path:
+    explicit = os.environ.get("LEMMALOG_SWEEP_PY")
+    if explicit:
+        return Path(explicit)
+    for name in ("lemmalog-factgen-engine.py", "lemmalog-end-session-factgen.py"):
+        candidate = scripts / name
+        if candidate.exists():
+            return candidate
+    return scripts / "lemmalog-factgen-engine.py"
+
+
+SWEEP_PY = _engine_path()
 MARK_NAME = "high-water.json"
 LOCK_NAME = "reconcile.lock"
 DEFAULT_MAX_SESSIONS = 4
@@ -119,7 +133,7 @@ class ReconcileError(RuntimeError):
 
 
 def _load_sweep():
-    """Import lemmalog-end-session-factgen.py by path (it is a script, not a package)."""
+    """Import the canonical engine script by path (it is a script, not a package)."""
     mod = sys.modules.get("lemmalog_sweep")
     if mod is not None:
         return mod
@@ -180,6 +194,56 @@ def write_mark(env: dict, mark: dict) -> None:
         os.close(fd)
     os.replace(tmp, path)
     os.chmod(path, 0o600)
+
+
+# -------------------------------------------------------------------------- config gate
+def _memory_block(path: Path) -> dict[str, str]:
+    """The flat ``memory:`` keys, parsed without a YAML dependency (this script is stdlib-only).
+
+    Reconcile is scheduled by Hermes cron, so its enable switch lives in the same
+    ``$HERMES_HOME/config.yaml`` as the rest of the lemmalog switchboard. The value parser is
+    deliberately small: booleans are the only shape the gate consumes.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    out: dict[str, str] = {}
+    in_memory = False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not raw[0].isspace():
+            in_memory = raw.split(":", 1)[0].strip() == "memory"
+            continue
+        if in_memory and ":" in line:
+            key, _, value = line.partition(":")
+            if key.strip():
+                out[key.strip()] = value.split(" #", 1)[0].strip().strip("'\"")
+    return out
+
+
+def _truthy(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def config_gate_enabled(home: Path | str | None = None) -> bool:
+    """True only when the home's config says this reconcile writer may run.
+
+    ``memory.lemmalog_reconcile_enabled`` is default-off; ``memory.lemmalog_enabled`` remains
+    the master switch when present (default true). A missing/unreadable config is off, never
+    on: an unattended writer must not start because its gate could not be parsed.
+    """
+    home = Path(home or os.environ.get("HERMES_HOME") or (HOME / ".hermes")).expanduser()
+    memory = _memory_block(home / "config.yaml")
+    if "lemmalog_enabled" in memory and not _truthy(memory["lemmalog_enabled"]):
+        return False
+    return _truthy(memory.get("lemmalog_reconcile_enabled", False))
 
 
 # ---------------------------------------------------------------------------- candidates
@@ -564,7 +628,12 @@ def main(argv=None) -> int:
     ap.add_argument("--status", action="store_true", help="print the high-water mark and exit")
     ap.add_argument("--json", action="store_true", help="JSON summary on stdout")
     ap.add_argument("--no-nice", action="store_true")
+    ap.add_argument("--config-gate", action="store_true",
+                    help="exit 0 silently unless memory.lemmalog_reconcile_enabled is true")
     args = ap.parse_args(argv)
+
+    if args.config_gate and not args.status and not config_gate_enabled():
+        return 0
 
     try:
         sweep = _load_sweep()
