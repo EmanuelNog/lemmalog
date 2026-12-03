@@ -1555,12 +1555,16 @@ def test_br_gx520_state_counts_eligible_not_pre_floor_backlog(sweep, env):
     (env["dir"] / "high-water.json").write_text(json.dumps(
         {"version": 1, "floor_ts": floor, "sessions": {}}))
 
-    assert sweep.pending_counts(env) == {"pending": 3, "eligible": 1}
+    assert sweep.pending_counts(env) == {
+        "pending": 1, "eligible": 1, "skipped": 2,
+        "skipped_by_reason": {"before_floor": 2},
+    }
 
     sweep.run_sweep("recent", extractor=FakeExtractor("svc --port--> 8080"), env=env)
     st = json.loads((env["dir"] / "state.json").read_text())
     assert st["eligible"] == 0, "the only actionable session was just swept"
-    assert st["pending"] == 2, "pre-floor history stays visible as a backlog diagnostic"
+    assert st["pending"] == 0, "pending means actionable, not backlog"
+    assert st["skipped"] == 2 and st["skipped_by_reason"] == {"before_floor": 2}
 
 
 def test_br_gx520_reconcile_refreshes_state_json(rec, env):
@@ -1578,7 +1582,8 @@ def test_br_gx520_reconcile_refreshes_state_json(rec, env):
 
     st = json.loads((env["dir"] / "state.json").read_text())
     assert st["updated_at"] > 0, "state.json was not refreshed"
-    assert st["pending"] == 1 and st["eligible"] == 0, st
+    assert st["pending"] == 0 and st["eligible"] == 0, st
+    assert st["skipped"] == 1 and st["skipped_by_reason"] == {"before_floor": 1}
 
 
 def test_br_gx520_liveness_prefers_eligible(tmp_path):
@@ -2181,8 +2186,9 @@ def test_br_gx538_doubly_failing_route_is_skipped_and_not_repicked(sweep, env, m
     rec = state["sessions"]["s1"]
     assert rec["reason"] == "model_unavailable"
     assert rec["retry_at"] == res["retry_at"]
-    # the liveness numbers must agree: unanswered, but not actionable
-    assert state["pending"] == 1 and state["eligible"] == 0, state
+    # the liveness numbers must agree: unanswered, but skipped until the backoff expires
+    assert state["pending"] == 0 and state["eligible"] == 0, state
+    assert state["skipped"] == 1 and state["skipped_by_reason"] == {"retry_wait": 1}
 
     # the next run must not be picked again while the backoff is live
     res2 = sweep.run_sweep("s1", extractor=fake, env=env)

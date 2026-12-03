@@ -86,7 +86,7 @@ USAGE
                     [--window-tokens N] [--max-input-tokens N]
   lemmalog-factgen-engine.py --hook < payload.json      (reads the shell-hook payload on stdin)
   lemmalog-factgen-engine.py --hook-file PATH           (same, file-backed, for the detached child)
-  lemmalog-factgen-engine.py --pending                  (print {pending, eligible} as JSON)
+  lemmalog-factgen-engine.py --pending                  (print pending/skipped counts as JSON)
   lemmalog-factgen-engine.py --explain <id|latest> [--explain-limit N] [--drops-json <id|latest>]
                                                (reason histogram from an existing manifest;
                                                 never calls the model)
@@ -3596,16 +3596,18 @@ def _write_state(env: dict, result: dict, session_id: str) -> None:
 def _write_counts(env: dict, state: dict) -> dict:
     """Refresh the session counts and persist state.json.
 
-    `pending` is every unfinished allowed session — INCLUDING pre-floor history, which is
-    why it never clears (br-gx5.20 measured pending=218 against 1 reconcilable session).
-    `eligible` is the actionable number: pending, inside the reconcile pass's bootstrap
-    floor, above its high-water mark. The liveness reader alarms on `eligible` and keeps
-    `pending` as a backlog diagnostic.
+    `pending` is the actionable number: sessions that will actually run — inside the
+    reconcile pass's floor, above its high-water mark, with no retry backoff. Pre-floor
+    history is reported as `skipped` (with `skipped_by_reason`), never as pending; it used
+    to inflate pending forever (br-gx5.20 measured 218 against 1 actionable session).
+    `eligible` is kept as an alias for the liveness readers.
     """
     counts = pending_counts(env, state)
     state.update({
         "pending": counts["pending"],
         "eligible": counts["eligible"],
+        "skipped": counts["skipped"],
+        "skipped_by_reason": counts["skipped_by_reason"],
         "bytes": env["store"].stat().st_size if env["store"].exists() else 0,
         "updated_at": time.time(),
     })
@@ -3786,27 +3788,32 @@ def eligible_sessions(env: dict) -> list[str]:
 
 
 def pending_counts(env: dict, state: dict | None = None) -> dict:
-    """{"pending", "eligible"} — backlog vs actionable, the two numbers br-gx5.20 wants.
+    """{"pending", "eligible", "skipped", "skipped_by_reason"} — actionable vs ignored.
 
-    pending:  no state.json mark and no reconcile high-water mark — work not yet done,
-              including history older than the 72 h bootstrap floor (it never drains).
-    eligible: the same, restricted to sessions the reconcile pass would actually take:
-              started at or after `floor_ts` in high-water.json, and not already marked
-              there. 0 means idle, not broken; a permanent nonzero is real work.
+    pending (== eligible): an allowed, finished, non-empty session with no state mark and
+    no reconcile high-water mark, started at or after `floor_ts`, and not in retry backoff.
+    Those are the sessions a run will actually pick up.
+
+    skipped: the rest of the unfinished history, by reason (`before_floor`, `retry_wait`).
+    Pre-floor history must never read as work: 125 live sessions predating the install
+    floor looked like a backlog while only a handful were actionable (br-gx5.20).
     """
     state = _read_state(env) if state is None else state
     mark = read_high_water(env)
     floor = mark.get("floor_ts")
     marked = mark.get("sessions") or {}
     pending = eligible = 0
+    skipped_by_reason: dict[str, int] = {}
     for row in _allowed_session_rows(env):
         sid = row["id"]
         rec = (state.get("sessions") or {}).get(sid) or {}
+        if floor is not None and float(row["started_at"] or 0.0) < float(floor):
+            skipped_by_reason["before_floor"] = skipped_by_reason.get("before_floor", 0) + 1
+            continue
         if _retry_block(state, sid):
-            # br-gx5.38: the session's model is gone and the fallback failed too, so the
-            # sweep will skip it until retry_at. It is unanswered (pending) but not
-            # actionable, which is exactly what `eligible` must mean.
-            pending += 1
+            # br-gx5.38: the model is gone and the fallback failed too; the sweep will skip
+            # it until retry_at, so it is not actionable and not pending.
+            skipped_by_reason["retry_wait"] = skipped_by_reason.get("retry_wait", 0) + 1
             continue
         if rec:
             # Only a stamped state record can be stale (the transcript may have grown);
@@ -3822,10 +3829,10 @@ def pending_counts(env: dict, state: dict | None = None) -> dict:
         if max_msg_id > 0 and max_msg_id <= int((marked.get(sid) or {}).get("max_msg_id") or 0):
             continue  # the reconcile pass already swept it
         pending += 1
-        if floor is not None and float(row["started_at"] or 0.0) < float(floor):
-            continue
         eligible += 1
-    return {"pending": pending, "eligible": eligible}
+    return {"pending": pending, "eligible": eligible,
+            "skipped": sum(skipped_by_reason.values()),
+            "skipped_by_reason": skipped_by_reason}
 
 
 def count_pending(env: dict, state: dict | None = None) -> int:
