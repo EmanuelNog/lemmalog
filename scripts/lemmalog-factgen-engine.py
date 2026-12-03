@@ -3807,14 +3807,6 @@ def pending_counts(env: dict, state: dict | None = None) -> dict:
     for row in _allowed_session_rows(env):
         sid = row["id"]
         rec = (state.get("sessions") or {}).get(sid) or {}
-        if floor is not None and float(row["started_at"] or 0.0) < float(floor):
-            skipped_by_reason["before_floor"] = skipped_by_reason.get("before_floor", 0) + 1
-            continue
-        if _retry_block(state, sid):
-            # br-gx5.38: the model is gone and the fallback failed too; the sweep will skip
-            # it until retry_at, so it is not actionable and not pending.
-            skipped_by_reason["retry_wait"] = skipped_by_reason.get("retry_wait", 0) + 1
-            continue
         if rec:
             # Only a stamped state record can be stale (the transcript may have grown);
             # for everything else this hash check would open the DB once per session.
@@ -3828,6 +3820,14 @@ def pending_counts(env: dict, state: dict | None = None) -> dict:
         max_msg_id = int(row["max_msg_id"] or 0)
         if max_msg_id > 0 and max_msg_id <= int((marked.get(sid) or {}).get("max_msg_id") or 0):
             continue  # the reconcile pass already swept it
+        if floor is not None and float(row["started_at"] or 0.0) < float(floor):
+            skipped_by_reason["before_floor"] = skipped_by_reason.get("before_floor", 0) + 1
+            continue
+        if _retry_block(state, sid):
+            # br-gx5.38: the model is gone and the fallback failed too; the sweep will skip
+            # it until retry_at, so it is not actionable and not pending.
+            skipped_by_reason["retry_wait"] = skipped_by_reason.get("retry_wait", 0) + 1
+            continue
         pending += 1
         eligible += 1
     return {"pending": pending, "eligible": eligible,
