@@ -308,6 +308,22 @@ MULTI_PREFIXES = (
 # person-shaped, so they are not in the sweep's vocabulary (privacy, not semantics).
 FUNCTIONAL_PREFIXES = ("status", "phone", "address", "email", "version", "value_of",
                        "current_value")
+#: Measurement relations that describe one current reading of one subject. They are not
+#: generic prefixes (a `rendered_*` relation may be a historical note), but these exact
+#: slots are functional: two values in one batch are an old and a new reading, not two
+#: independent properties. Measured 2026-12-03: `1920x1080 image --rendered_cells-->`
+#: held both 57x16 and 160x45 as current because the slot was undeclared.
+FUNCTIONAL_RELATIONS = frozenset({
+    "rendered_cells", "rendered_as", "renders_as", "rendered_before", "rendered_after",
+})
+
+#: Values that describe the act of producing facts, not knowledge. They are true for one
+#: run and false after the next restart/render; storing them makes the block inject a
+#: timestamp or a log counter as current state. Measured on the live store 2026-12-03.
+TRANSIENT_RELATIONS = frozenset({
+    "started_at", "rebuilt_at", "pid", "snapshot_mtime", "runs_today_facts",
+    "log_field", "edge_sample", "catalog_line_example",
+})
 
 # br-gx5.52: a FUNCTIONAL slot holds one current value per (subject, relation). When the subject
 # is a stand-in rather than a component, unrelated facts share the slot and evict each other.
@@ -1085,6 +1101,8 @@ def relation_verdict(relation: str, declared) -> tuple[bool, str]:
     for prefix in FUNCTIONAL_PREFIXES:
         if rel.startswith(prefix):
             return True, "functional"
+    if rel in FUNCTIONAL_RELATIONS:
+        return True, "functional_measurement"
     if rel in set(declared or ()):
         return True, "declared_exclusive"
     return False, "relation_not_functional_and_not_exclusive"
@@ -1762,6 +1780,9 @@ def _filter_facts(parsed: list[dict], declared, allow: set[str], deny: set[str],
         rel = str(fact["relation"] or "").strip()
         if not re.fullmatch(r"[a-z0-9_]+", rel):
             drops.append(_drop_row(fact, "relation_syntax"))
+            continue
+        if rel in TRANSIENT_RELATIONS:
+            drops.append(_drop_row(fact, "transient_relation"))
             continue
         if closed_vocab_enabled():
             ok, reason = relation_verdict(fact["relation"], declared)

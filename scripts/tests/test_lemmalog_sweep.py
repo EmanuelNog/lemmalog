@@ -112,6 +112,30 @@ def test_a_run_records_what_it_confirmed(sweep, env):
     assert oct(path.stat().st_mode)[-3:] == "600", "the record is as private as the store"
 
 
+def test_run_artifacts_and_factgen_meta_are_not_facts(sweep):
+    """A PID, a start time and a log-field name are observations of one run, not knowledge.
+
+    Measured on the live store 2026-12-03: one mid-session batch wrote
+    `hermes-gateway.service --started_at--> 08:35`, `lemmalog-factgen --log_field--> facts`,
+    and `ui-tui/dist/entry.js --rebuilt_at--> 10:44` beside durable facts. They become false
+    on the next restart/render and add no queryable value; reject them before the write seam.
+    """
+    parsed = [
+        {"subject": "hermes-gateway.service", "relation": "started_at", "object": "08:35", "confidence": 0.9},
+        {"subject": "ui-tui/dist/entry.js", "relation": "rebuilt_at", "object": "10:44", "confidence": 0.9},
+        {"subject": "lemmalog-factgen", "relation": "log_field", "object": "facts", "confidence": 0.9},
+        {"subject": "hermes-gateway.service", "relation": "pid", "object": "2830588", "confidence": 0.9},
+        {"subject": "lemmalog", "relation": "snapshot_mtime", "object": "09:36:31", "confidence": 0.9},
+        {"subject": "lemmalog", "relation": "runs_today_facts", "object": "44 71 48 67 108 34 35", "confidence": 0.9},
+        {"subject": "svc", "relation": "version", "object": "1.2.3", "confidence": 0.9},
+    ]
+    kept, drops = sweep._filter_facts(parsed, declared=set(), allow=set(), deny=set())
+    kept_triples = {(f["subject"], f["relation"], f["object"]) for f in kept}
+    assert ("svc", "version", "1.2.3") in kept_triples
+    assert len(kept) == 1, kept
+    assert {d["reason"] for d in drops} == {"transient_relation"}
+
+
 def test_no_intake_cap_keeps_every_validated_row(sweep):
     """The intake cap was removed 2026-11-25 (user decision): it dropped 30-90 real facts per
     session as `cap_exceeded`. Every row that passes validation now lands, in the model's order."""
@@ -808,6 +832,38 @@ def test_multi_prefixed_relations_are_written_as_multi_edges(sweep, env):
     res = sweep.run_sweep("s1", extractor=FakeExtractor("repo --tagged--> v1.2"), env=env)
     assert res["facts_written"] == 1, res["drops"]
     assert ("repo", "tagged", "v1.2") in current(env["store"])
+
+
+def test_rendered_cells_is_a_functional_slot(sweep):
+    """A rendered-cell count is one measurement per image, not an accumulating tag list.
+
+    The same 10:46 batch wrote both 57x16 and 160x45 and both stayed current because
+    `rendered_cells` was neither functional nor declared. The measurement relations are
+    functional by name; one current value survives a same-timestamp batch.
+    """
+    for rel in ("rendered_cells", "rendered_as", "renders_as", "rendered_before"):
+        ok, reason = sweep.relation_verdict(rel, declared=set())
+        assert ok is True, (rel, reason)
+    assert sweep.relation_verdict("rendered", declared=set())[0] is False
+
+
+def test_rendered_cells_same_timestamp_batch_keeps_one_current_value(sweep, env):
+    """The same measurement twice in one batch must not leave two current values.
+
+    This is the live 10:46 batch: the extractor saw 57x16 then 160x45 and wrote both because
+    the relation was undeclared. With the measurement slot functional, `_observe_groups`
+    keeps the first candidate and reports the second as a same-ts contradiction.
+    """
+    make_db(env["db"], [base_session()])
+    res = sweep.run_sweep(
+        "s1",
+        extractor=FakeExtractor("1920x1080 image --rendered_cells--> 57x16\n"
+                                "1920x1080 image --rendered_cells--> 160x45"),
+        env=env)
+    assert res["status"] == "ok", res
+    values = [row for row in current(env["store"])
+              if row[0] == "1920x1080 image" and row[1] == "rendered_cells"]
+    assert len(values) == 1, values
 
 
 def test_relation_verdict_rejects_undeclared_lookalikes(sweep):
