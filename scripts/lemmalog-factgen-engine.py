@@ -578,6 +578,43 @@ PROCESS_META_RULE = (
     "sentence only makes sense to someone reading this extraction, it is not a fact."
 )
 
+#: br-gx5.134.10 (X1): the extractor's own provenance. The suffix is what makes the judge's
+#: fail-closed support check meaningful: a quote is a VERBATIM span the extractor read, and
+#: msg_index names the turn it read it from (0-based, counting the messages above in order).
+#: The sweep parses both into fact.quote / fact.msg_index; a line that omits the suffix is
+#: still kept (the store does not drop evidence it can otherwise validate) and flagged no_quote.
+QUOTE_RULE = (
+    "- PROVENANCE. Every fact line MUST end with ` :: <verbatim quote> @ <msg_index>`: "
+    "<verbatim quote> is ONE contiguous span copied character-for-character from a single "
+    "line of the turn that states the fact (same characters, spacing and backslashes; no "
+    "ellipsis, no paraphrase, never two lines or table cells joined), and <msg_index> is the "
+    "0-based position of that message in the conversation above (the first message above is "
+    "0). Example: `gateway --port--> 8099 :: the gateway listens on port 8099 @ 4`. "
+    "If no single line states the fact verbatim, omit that fact rather than paraphrase or "
+    "join text; never invent or reconstruct a quote."
+)
+
+#: br-gx5.134.10 (X1): one config fact per key, value included. The old shape emitted the
+#: key name as its own object (17 META rows on the audited corpus) beside or instead of a
+#: value fact, which the store cannot supersede and a reader cannot use.
+CONFIG_SCHEMA_RULE = (
+    "- CONFIG FACTS. A config setting is ONE fact per key: emit "
+    "`config --key--> key=value` (or `subject --config--> key=value`) with the value copied "
+    "verbatim, never a key-name-only twin and never a separate line whose object is just the "
+    "key name."
+)
+
+#: br-gx5.134.10 / br-gx5.134.6 (J6.6): structured values are one object, not tokens to trim.
+OBJECT_GRAMMAR_RULE = (
+    "- OBJECT GRAMMAR. Copy a cron expression (`*/6 * * * *`), a range (`34-51d`), a "
+    "key=value pair (`journal_mode=WAL`) and an IPv4/CIDR (`192.168.121.199/24`) WHOLE as "
+    "the object; never trim a cron to a single token or split a key from its value."
+)
+
+
+def _rule_enabled(env_name: str) -> bool:
+    return os.environ.get(env_name, "on").strip().lower() not in ("off", "0", "false", "no")
+
 #: Measured: what a session reuses after a compaction is dominated by exact hard values — paths
 #: (73% of them), ports, versions, env names, hosts. A fact per value makes them storable; the
 #: prose a summariser would otherwise carry does not survive as a fact at all.
@@ -664,6 +701,16 @@ def instruction_for(preamble: str, relations, date: str) -> str:
     # (the suite caught it). `LEMMALOG_HARD_STATE_RULE=off` restores v1 byte-for-byte.
     if os.environ.get("LEMMALOG_HARD_STATE_RULE", "on").strip().lower() not in ("off", "0", "false", "no"):
         text = text + "\n" + HARD_STATE_RULE
+    # br-gx5.134.10 (X1): extractor provenance and the config/grammar schemas. Each is an
+    # append with its own switch so a control arm restores the previous prompt byte-for-byte.
+    # Kept before the subject/meta rules so turning those two off still leaves a strict
+    # prefix (the append-only invariant their test pins).
+    if _rule_enabled("LEMMALOG_QUOTE_RULE"):
+        text = text + "\n" + QUOTE_RULE
+    if _rule_enabled("LEMMALOG_CONFIG_RULE"):
+        text = text + "\n" + CONFIG_SCHEMA_RULE
+    if _rule_enabled("LEMMALOG_OBJECT_RULE"):
+        text = text + "\n" + OBJECT_GRAMMAR_RULE
     # A/B knob (br-gx5.52 mode B): append EXTRA subject rules without touching the pinned
     # v1 text, so a run with the knob set and a run without it differ in exactly this line
     # and the comparison stays honest. Empty/unset -> byte-identical v1.
@@ -1278,8 +1325,27 @@ def object_in_transcript(obj: str, messages: list[dict]) -> bool:
     return False
 
 
+def object_grammar(obj: str) -> str:
+    """Structured values preserved whole (J6.6), read from the shared object_norm module."""
+    return _object_norm().object_grammar(obj)
+
+
+#: J6.6's preserve-whole grammars. Paths/IPs are not in the set: the status/version shape
+#: gates already judge those slots and a path is not automatically a status value.
+PRESERVED_GRAMMARS = frozenset(("cron", "range", "key_value", "cidr"))
+
+
+def parse_loss_reason(relation: str, obj: str) -> str:
+    """A cron cut to a bare integer is a parse loss, not a storable object (J6.6)."""
+    return _object_norm().parse_loss_reason(relation, obj)
+
+
 def relation_shape_problem(relation: str, obj: str) -> str:
     """Why this object cannot live in that slot, or "" when it can."""
+    # br-gx5.134.6/10: a structured grammar (cron, range, key=value, CIDR) is already
+    # preserved by the extractor; the shape gate must not refuse it as "prose".
+    if object_grammar(obj) in PRESERVED_GRAMMARS:
+        return ""
     shape = object_shape(obj)
     if relation == "version":
         # A version slot holds a semver, a commit, or a date. Never a model description.
@@ -1317,6 +1383,9 @@ def gate_fact(fact: dict, messages: list[dict]) -> str:
     if not object_in_transcript(fact.get("object") or "", messages):
         return "gate:object_not_in_transcript"
     relation = fact.get("relation") or ""
+    lost = parse_loss_reason(relation, fact.get("object") or "")
+    if lost:
+        return f"gate:{lost}"
     if relation_shape_problem(relation, fact.get("object") or ""):
         return f"gate:shape:{relation}"
     return ""
@@ -1397,22 +1466,41 @@ def _facts_lib():
         spec.loader.exec_module(mod)
         _FACTS_LIB = mod
     return _FACTS_LIB
-_LINE_RE = re.compile(r"^(?P<subj>.+?)\s*--\s*(?P<rel>[^\-\[]+)(?:\[(?P<conf>[0-9.]+)\])?\s*-->\s*(?P<obj>.+)$")
+_LINE_RE = re.compile(r"^(?P<subj>.+?)\s*--\s*(?P<rel>[^\-\[\]]+)(?:\[(?P<conf>[0-9.]+)\])?\s*-->\s*(?P<obj>.+)$")
+
+#: br-gx5.134.10 (X1): `SUBJECT --rel--> OBJECT :: <verbatim quote> @ <msg_index>`.
+#: Greedy body + suffix anchored at the END so a quote containing `::` or `@` still parses;
+#: the trailing integer is what makes the split unambiguous. No suffix = no_quote, line kept.
+_QUOTE_SUFFIX_RE = re.compile(
+    r"^(?P<body>.*)\s+::\s+(?P<quote>.+?)\s+@\s+(?P<msg_index>-?\d+)\s*$")
+
+
+def _split_quote_suffix(line: str) -> tuple[str, str, "int | None"]:
+    """Return (fact body, verbatim quote, msg_index); suffix absent -> (line, '', None)."""
+    m = _QUOTE_SUFFIX_RE.match(line or "")
+    if not m:
+        return line, "", None
+    try:
+        msg_index = int(m.group("msg_index"))
+    except (TypeError, ValueError):
+        msg_index = None
+    return m.group("body").strip(), (m.group("quote") or "").strip(), msg_index
 
 
 def parse_facts(text: str) -> list[dict]:
-    """`S --rel[0.9]--> O` lines out of the model reply. Unknown shapes are dropped."""
+    """`S --rel[0.9]--> O [:: quote @ msg_index]` lines out of the model reply."""
     facts = []
     for raw in (text or "").splitlines():
         line = raw.strip().strip("`")
         if not line or line.startswith("#"):
             continue
+        body, quote, msg_index = _split_quote_suffix(line)
         # Two facts on one line merge silently (the object absorbs the second): drop as
         # malformed rather than store one fact whose value contains a fake `-->`.
-        if line.count("-->") > 1:
+        if body.count("-->") > 1:
             facts.append({"line": line, "malformed": True})
             continue
-        m = _LINE_RE.match(line)
+        m = _LINE_RE.match(body)
         if not m:
             facts.append({"line": line, "malformed": True})
             continue
@@ -1422,8 +1510,14 @@ def parse_facts(text: str) -> list[dict]:
                 subj = subj[1:-1].strip()
             if len(obj) > 1 and obj.startswith(needle) and obj.endswith(needle):
                 obj = obj[1:-1].strip()
-        facts.append({"line": line, "subject": subj, "relation": rel, "object": obj,
-                      "confidence": _fact_confidence(m.group("conf"))})
+        fact = {"line": line, "subject": subj, "relation": rel, "object": obj,
+                "confidence": _fact_confidence(m.group("conf")),
+                "quote": quote, "msg_index": msg_index}
+        if not quote:
+            # Kept (the value is still a fact) but flagged and counted: the extractor did
+            # not supply the provenance J1's fail-closed support check needs.
+            fact["no_quote"] = True
+        facts.append(fact)
     return facts
 
 
@@ -1456,6 +1550,31 @@ def ui_fragment_problem(fact: dict) -> str:
     if rel in _META_RELATIONS and _CLOCK_FRAGMENT.match(obj):
         return "ui_fragment"
     return ""
+
+
+#: br-gx5.134.10 (X1): the config schema says one fact per key WITH its value
+#: (`config --key--> key=value`). A key-name-only line is the META twin the schema forbids.
+META_KEY_RELATIONS = frozenset(("config_key", "key", "config_key_name"))
+
+
+def meta_key_problem(fact: dict, facts: list[dict]) -> str:
+    """`meta_key` when a value twin exists, `meta_key_bare` for a key name alone."""
+    rel = str(fact.get("relation") or "").strip()
+    obj = str(fact.get("object") or "").strip()
+    if rel not in META_KEY_RELATIONS:
+        return ""
+    if "=" in obj or not re.fullmatch(r"[A-Za-z_][\w.-]*", obj):
+        return ""
+    subject = str(fact.get("subject") or "").strip()
+    for other in facts or ():
+        if other is fact or other.get("malformed"):
+            continue
+        if str(other.get("subject") or "").strip() != subject:
+            continue
+        oobj = str(other.get("object") or "")
+        if oobj.startswith(obj + "=") or str(other.get("relation") or "").strip() == obj:
+            return "meta_key"
+    return "meta_key_bare"
 
 
 def sanitize_entity(text: str) -> str:
@@ -1784,6 +1903,10 @@ def _filter_facts(parsed: list[dict], declared, allow: set[str], deny: set[str],
         if rel in TRANSIENT_RELATIONS:
             drops.append(_drop_row(fact, "transient_relation"))
             continue
+        # br-gx5.134.10: a cron trimmed to a bare integer is a parse loss, not a fact.
+        if parse_loss_reason(rel, fact.get("object") or ""):
+            drops.append(_drop_row(fact, "parse_loss"))
+            continue
         if closed_vocab_enabled():
             ok, reason = relation_verdict(fact["relation"], declared)
             if not ok:
@@ -1824,6 +1947,10 @@ def _filter_facts(parsed: list[dict], declared, allow: set[str], deny: set[str],
             continue
         object_before = fact["object"]
         obj_problem = entity_problem(object_before)
+        # br-gx5.134.6/10: a structured grammar object (cron, range, key=value, CIDR) is
+        # preserved WHOLE. Running the punctuation sanitiser over `*/6 * * * *` collapsed it
+        # to `6` (the 3 hand-verified WRONG rows); it must stay intact or be refused whole.
+        grammar = object_grammar(object_before)
         prose_rehome: dict | None = None
         if obj_problem == "prose" and (
                 REHOME_PROSE_MIN_WORDS <= len(object_before.split()) <= REHOME_PROSE_MAX_WORDS):
@@ -1843,12 +1970,17 @@ def _filter_facts(parsed: list[dict], declared, allow: set[str], deny: set[str],
                 # a prefix by construction (br-gx5.44).
                 fact = dict(fact, relation=NOTE_CUT_RELATION, object=note)
                 obj_problem = None
-        elif obj_problem == "punctuation_in_spaced_name":
+        elif obj_problem == "punctuation_in_spaced_name" and grammar not in PRESERVED_GRAMMARS:
             candidate = salvage_trailing_token(object_before) or sanitize_entity(object_before)
             if candidate and entity_problem(candidate) is None:
                 fact = dict(fact, object=candidate)
                 rescues.append(("object", object_before, candidate))
                 obj_problem = None
+        if obj_problem is None:
+            meta_key = meta_key_problem(fact, parsed)
+            if meta_key:
+                drops.append(_drop_row(fact, meta_key))
+                continue
         if (obj_problem is None and str(fact.get("relation")) == "status"
                 and str(fact["object"]).strip().lower() in CLASSIFIER_VALUES):
             drops.append(_drop_row(fact, "process_meta"))
@@ -2578,6 +2710,10 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
         # exact prompt sent — the delta from v1 must be auditable from the manifest alone.
         "prompt_subject": None, "store_subject": None, "prompt_overlay": [],
         "prompt_sha256": None, "prompt_chars": 0,
+        # br-gx5.134.10 (X1): provenance counters. `no_quote` is the extractor's compliance
+        # gap (parsed candidate lines with no `:: quote @ msg_index`); every such fact is
+        # kept and carries no_quote=True.
+        "no_quote": 0, "quoted_facts": 0,
     }
 
     def elapsed():
@@ -2785,9 +2921,27 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
             result.update(_sum_usage(parse_usage(first_usage), parse_usage(usage2)))
             n_first = sum(1 for f in parse_facts(first_text) if not f.get("malformed"))
             n_second = sum(1 for f in parse_facts(text2) if not f.get("malformed"))
-            # More facts wins; on a tie prefer a reply that was NOT cut (so a partial but
-            # complete-looking first tail never beats an untruncated retry).
-            if n_second > n_first or (n_second == n_first and finish2 not in ("length", "")):
+            # br-gx5.134.10: provenance is part of the format contract, not a nice-to-have.
+            # A larger retry that ignores `:: quote @ msg_index` must not outrank a shorter
+            # reply that carries it (measured: a 79-line retry with 1 quote beat a 37-line
+            # all-quoted reply and dropped compliance to 1%).
+            def _quote_rate(text: str) -> float:
+                rows = [f for f in parse_facts(text) if not f.get("malformed")]
+                if not rows:
+                    return 1.0
+                return sum(1 for f in rows if f.get("quote")) / len(rows)
+
+            first_rate, second_rate = _quote_rate(first_text), _quote_rate(text2)
+            if second_rate >= 0.95 and first_rate < 0.95:
+                take_second = True
+            elif first_rate >= 0.95 and second_rate < 0.95:
+                take_second = False
+            else:
+                # More facts wins; on a tie prefer a reply that was NOT cut (so a partial but
+                # complete-looking first tail never beats an untruncated retry).
+                take_second = (n_second > n_first
+                               or (n_second == n_first and finish2 not in ("length", "")))
+            if take_second:
                 text = text2
                 result["finish_reason"] = finish2
     # br-gx5.39: what we said we would send, and the provider's own count for the same
@@ -2836,6 +2990,9 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
             result["finish_reason"] = finish2
             parsed = parse_facts(text)
             result["parsed_candidates"] = sum(1 for f in parsed if not f.get("malformed"))
+    parseable = [f for f in parsed if not f.get("malformed")]
+    result["no_quote"] = sum(1 for f in parseable if f.get("no_quote"))
+    result["quoted_facts"] = len(parseable) - result["no_quote"]
     # br-gx5.46: a reply that yields no fact LINE at all is otherwise invisible — the manifest
     # shows parsed=0 and an empty drops histogram, so a rambling model and a broken parser look
     # identical. Keep a bounded copy whenever the reply produced nothing or was cut off.
@@ -2912,7 +3069,13 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
                           f"{_msg_anchor(fact, evidence, ev_rows)}:ts={fact['ts']}")
         # br-gx5.133: keep the supporting span next to the pointer. Without it the citation is
         # only "a row whose text contains the value", which cannot be judged for entailment.
-        fact["quote"] = find_quote(fact, evidence)
+        # br-gx5.134.10: an extractor-supplied quote is its own evidence and must not be
+        # replaced by this fallback; find_quote only fills rows that arrived with no quote.
+        if not (fact.get("quote") or "").strip():
+            fact["quote"] = find_quote(fact, evidence)
+            fact["quote_source"] = "derived" if fact["quote"] else "none"
+        else:
+            fact["quote_source"] = "extractor"
         attributed.append(fact)
     if refused:
         result["future_ts_refused"] = len(refused)
@@ -3351,6 +3514,10 @@ def _write_manifest(env: dict, session_id: str, result: dict, session: dict,
         # candidates the model produced (excluding unparseable lines) and the reason
         # histogram over every candidate that did not survive the filter
         "parsed_candidates": result.get("parsed_candidates", 0),
+        # br-gx5.134.10 (X1): extractor provenance coverage. quoted_facts = candidates that
+        # ended `:: quote @ msg_index`; no_quote = kept-but-unprovenanced candidates.
+        "quoted_facts": result.get("quoted_facts", 0),
+        "no_quote": result.get("no_quote", 0),
         # br-gx5.134.25: candidates collapsed because the session asserted the same
         # (subject, relation, object) twice. Their own bucket, so they never read as facts.
         "duplicate_facts": result.get("duplicate_facts", 0),

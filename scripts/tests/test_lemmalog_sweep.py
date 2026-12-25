@@ -3179,3 +3179,136 @@ def test_prune_pre_batch_keeps_the_newest_store_copies(sweep, tmp_path):
     assert len(list(tmp_path.glob("memory.snap.pre-batch-*"))) == 10
     assert (tmp_path / "unrelated.txt").read_text() == "keep"
     assert sweep.prune_pre_batch(store, keep=0) == []
+
+
+# ------------------------- br-gx5.134.10 (X1): provenance, config schema, object grammar
+def test_x1_instruction_requires_quote_config_schema_and_object_grammar(sweep, monkeypatch):
+    """X1: quote @ msg_index, one config key=value fact per key, structured objects whole."""
+    for name in ("LEMMALOG_QUOTE_RULE", "LEMMALOG_CONFIG_RULE", "LEMMALOG_OBJECT_RULE"):
+        monkeypatch.delenv(name, raising=False)
+    text = sweep.instruction_for("BASE {rels} {date} {turns}", ["port"], "2026-12-25")
+    assert ":: <verbatim quote> @ <msg_index>" in text
+    assert "config --key--> key=value" in text
+    assert "never a key-name-only twin" in text
+    for shape in ("*/6 * * * *", "34-51d", "journal_mode=WAL", "192.168.121.199/24"):
+        assert shape in text, shape
+
+    monkeypatch.setenv("LEMMALOG_QUOTE_RULE", "off")
+    assert ":: <verbatim quote> @ <msg_index>" not in sweep.instruction_for(
+        "BASE {rels} {date} {turns}", ["port"], "2026-12-25")
+    monkeypatch.setenv("LEMMALOG_CONFIG_RULE", "off")
+    assert "config --key--> key=value" not in sweep.instruction_for(
+        "BASE {rels} {date} {turns}", ["port"], "2026-12-25")
+    monkeypatch.setenv("LEMMALOG_OBJECT_RULE", "off")
+    assert "OBJECT GRAMMAR" not in sweep.instruction_for(
+        "BASE {rels} {date} {turns}", ["port"], "2026-12-25")
+
+
+def test_x1_parse_facts_parses_quote_and_msg_index_and_flags_no_quote(sweep):
+    parsed = sweep.parse_facts(
+        "svc --port[0.9]--> 8080 :: the proxy listens on 8080 @ 1\n"
+        "svc --status--> listening\n"
+        "host --note--> user@host.example :: mail to user@host @ 3")
+    assert parsed[0]["object"] == "8080"
+    assert parsed[0]["quote"] == "the proxy listens on 8080"
+    assert parsed[0]["msg_index"] == 1 and not parsed[0].get("no_quote")
+    assert parsed[1]["quote"] == "" and parsed[1]["msg_index"] is None
+    assert parsed[1]["no_quote"] is True, "a line without provenance is kept and flagged"
+    # the suffix parser must not split at an @ inside the quote
+    assert parsed[2]["quote"] == "mail to user@host" and parsed[2]["msg_index"] == 3
+    assert parsed[2]["object"] == "user@host.example"
+
+
+def test_x1_sweep_stores_extractor_quote_and_msg_index_and_counts_gaps(sweep, env, tmp_path):
+    # A plain home is not enough after the write-policy tests: `lemmalog_toggles` is cached
+    # in sys.modules by them, so give this run an explicit home whose config resolves to the
+    # default (assert) write mode.
+    home = home_with_toggles(tmp_path, "")
+    env = {**env, "hermes_home": str(home)}
+    make_db(env["db"], [base_session()])
+    line = "svc --port[0.9]--> 8080 :: the proxy listens on 8080 @ 1"
+    res = sweep.run_sweep("s1", extractor=FakeExtractor(line), env=env)
+    assert res["facts_written"] == 1, (res.get("status"), res.get("reason"), res.get("drops"), res.get("facts"))
+    fact = res["facts"][0]
+    assert fact["quote"] == "the proxy listens on 8080"
+    assert fact["msg_index"] == 1
+    assert fact["quote_source"] == "extractor"
+    assert not fact.get("no_quote")
+    assert res["quoted_facts"] == 1 and res["no_quote"] == 0
+    manifest = json.loads((env["dir"] / "manifests" / "s1.json").read_text())
+    row = manifest["facts"][0]
+    assert row["quote"] == "the proxy listens on 8080" and row["msg_index"] == 1
+    assert manifest["quoted_facts"] == 1 and manifest["no_quote"] == 0
+
+    env["db"].unlink()
+    make_db(env["db"], [base_session("s2", facts_obj="9090", ts=(1700.0, 1800.0))])
+    res2 = sweep.run_sweep("s2", extractor=FakeExtractor("svc --port[0.9]--> 9090"), env=env)
+    assert res2["facts_written"] == 1, (res2.get("status"), res2.get("reason"), res2.get("drops"), res2.get("facts"))
+    assert res2["facts"][0]["no_quote"] is True
+    assert res2["no_quote"] == 1 and res2["quoted_facts"] == 0
+    assert res2["facts"][0]["msg_index"] is None
+
+
+def test_x1_config_schema_one_key_value_fact_and_no_key_only_twin(sweep):
+    parsed = sweep.parse_facts(
+        "config --key--> model.default=deepseek-v4.1-flash\n"
+        "config --key--> model.default")
+    kept, drops = sweep._filter_facts(parsed, set(), set(), set())
+    assert [(f["subject"], f["relation"], f["object"]) for f in kept] == [
+        ("config", "key", "model.default=deepseek-v4.1-flash")]
+    assert [d["reason"] for d in drops] == ["meta_key"]
+    bare, bare_drops = sweep._filter_facts(
+        sweep.parse_facts("config --key--> model.default"), set(), set(), set())
+    assert bare == [] and bare_drops[0]["reason"] == "meta_key_bare"
+    # the value-shaped grammar is protected from the shape gate
+    assert sweep.relation_shape_problem("current_value", "model.default=deepseek-v4.1-flash") == ""
+    assert sweep.relation_shape_problem("status", "compact=1") == ""
+
+
+def test_x1_object_grammar_preserves_cron_range_keyvalue_cidr(sweep):
+    assert sweep.object_grammar("*/6 * * * *") == "cron"
+    assert sweep.object_grammar("34-51d") == "range"
+    assert sweep.object_grammar("journal_mode=WAL") == "key_value"
+    assert sweep.object_grammar("192.168.121.199/24") == "cidr"
+    assert sweep.object_grammar("6") == ""
+    assert sweep.parse_loss_reason("schedule", "6") == "parse_loss"
+    assert sweep.parse_loss_reason("schedule", "*/6 * * * *") == ""
+
+    parsed = sweep.parse_facts(
+        "jobs --schedule--> 0 9 * * *\n"
+        "job --schedule--> 6\n"
+        "metric --interval--> 34-51d\n"
+        "config --key--> journal_mode=WAL\n"
+        "host --cidr--> 192.168.121.199/24")
+    kept, drops = sweep._filter_facts(parsed, set(), set(), set())
+    triples = {(f["subject"], f["relation"], f["object"]) for f in kept}
+    assert ("jobs", "schedule", "0 9 * * *") in triples
+    assert ("metric", "interval", "34-51d") in triples
+    assert ("config", "key", "journal_mode=WAL") in triples
+    assert ("host", "cidr", "192.168.121.199/24") in triples
+    assert ("job", "schedule", "6") not in triples
+    assert [(d["reason"], d.get("object")) for d in drops] == [("parse_loss", "6")]
+
+    # a cron the punctuation sanitiser would have collapsed to `6` must be refused WHOLE
+    cron = sweep.parse_facts("cron --schedule--> */6 * * * *")
+    kept2, drops2 = sweep._filter_facts(cron, set(), set(), set())
+    assert kept2 == []
+    assert drops2[0]["object"] == "*/6 * * * *"
+    assert drops2[0]["reason"] == "invalid_entity:punctuation_in_spaced_name"
+
+
+def test_x1_truncated_retry_does_not_beat_a_quote_compliant_reply(sweep, env, tmp_path):
+    """A larger retry that ignores the provenance suffix must not outrank a quoted reply."""
+    env = {**env, "hermes_home": str(home_with_toggles(tmp_path, ""))}
+    make_db(env["db"], [base_session()])
+    quoted = ("svc --port--> 8080 :: the proxy listens on 8080 @ 1\n"
+              "svc --status--> listening :: the proxy is listening @ 1")
+    unquoted = ("svc --port--> 8080\nsvc --status--> listening\nsvc --note--> second attempt")
+    ex = ScriptedExtractor([
+        (quoted, {"prompt_tokens": 1000, "completion_tokens": 2400}, "length"),
+        (unquoted, {"prompt_tokens": 1000, "completion_tokens": 40}, "stop"),
+    ])
+    res = sweep.run_sweep("s1", extractor=ex, env=env)
+    assert res["truncated_retry"] is True
+    assert res["quoted_facts"] == 2 and res["no_quote"] == 0, res
+    assert res["facts_written"] == 2, res.get("drops")

@@ -39,6 +39,44 @@ _PATH_CHARS = r"[\w.@%+=~$<>-]+"
 #: a bare mention there does not anchor a claim about a specific line.
 _LOCATOR_LISTING = re.compile(r"\w\.\w{1,8}:\d+(?::\d+)?")
 
+#: Object grammars the extractor must copy WHOLE (judge-v2 J6.6 / br-gx5.134.6).
+#: The same six patterns live in lemmalog-eval/recompact/measure/gates.py; the sweep
+#: consumes them from here (one module, loaded by path) so a cron is never trimmed to
+#: a single number by the punctuation sanitiser.
+CRON_RE = re.compile(r"^(?:[0-9*/,\-]+\s+){4}[0-9*/,\-]+$")
+RANGE_RE = re.compile(r"^\d+(?:\.\d+)?-\d+(?:\.\d+)?\s?[a-zA-Z%]*$")
+CIDR_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}$")
+KV_RE = re.compile(r"^[A-Za-z_][\w.-]*\s*=\s*\S+$")
+PATH_RE = re.compile(r"^(?:~|\.{1,2})?/[\w.@+-]+(?:/[\w.@+-]+)*$")
+IP_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$")
+
+
+def object_grammar(obj: str) -> str:
+    """Which structured grammar the object belongs to, or '' (J6.6)."""
+    t = (obj or "").strip()
+    if CRON_RE.match(t):
+        return "cron"
+    if KV_RE.match(t):
+        return "key_value"
+    if CIDR_RE.match(t):
+        return "cidr"
+    if RANGE_RE.match(t):
+        return "range"
+    if PATH_RE.match(t):
+        return "path"
+    if IP_RE.match(t):
+        return "ip"
+    return ""
+
+
+def parse_loss_reason(relation: str, obj: str) -> str:
+    """A cron cut to a bare integer is a parse loss, not an extractor lie (J6.6)."""
+    rel = (relation or "").strip()
+    o = (obj or "").strip()
+    if rel in ("schedule", "cron", "interval") and re.fullmatch(r"\d{1,2}", o):
+        return "parse_loss"
+    return ""
+
 
 def expand(text: str) -> str:
     """Expand known variables and `~`; unknown placeholders stay put."""
