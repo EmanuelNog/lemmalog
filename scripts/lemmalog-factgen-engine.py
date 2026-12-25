@@ -88,6 +88,9 @@ USAGE
   lemmalog-factgen-engine.py --hook < payload.json      (reads the shell-hook payload on stdin)
   lemmalog-factgen-engine.py --hook-file PATH           (same, file-backed, for the detached child)
   lemmalog-factgen-engine.py --pending                  (print pending/skipped counts as JSON)
+  lemmalog-factgen-engine.py --apply-proposals [--limit N]   (validate and observe pending
+                                               curation/proposals.jsonl rows; --proposals-dry-run
+                                               validates without writing)
   lemmalog-factgen-engine.py --explain <id|latest> [--explain-limit N] [--drops-json <id|latest>]
                                                (reason histogram from an existing manifest;
                                                 never calls the model)
@@ -612,6 +615,19 @@ OBJECT_GRAMMAR_RULE = (
     "the object; never trim a cron to a single token or split a key from its value."
 )
 
+#: br-gx5.134.24: the extractor does not know where a value ends, so it cuts prose at
+#: arbitrary points. Record the delimiter per source format and copy the value up to it
+#: (or refuse a value that reaches the delimiter and still continues into the next field).
+VALUE_BOUNDARY_RULE = (
+    "- VALUE BOUNDARIES. Copy a value only up to the delimiter of its source format and "
+    "never cut it short before that delimiter: a bead dump title ends at end-of-line (take "
+    "the whole title to EOL); a git log subject ends at the blank line or next commit "
+    "header; a table row value ends at the column separator (`|`); a systemctl output "
+    "value ends at end-of-line. Never join the next column, row or line into one object; "
+    "if a value reaches its delimiter and the source still continues, stop at the "
+    "delimiter or omit the fact."
+)
+
 
 def _rule_enabled(env_name: str) -> bool:
     return os.environ.get(env_name, "on").strip().lower() not in ("off", "0", "false", "no")
@@ -712,6 +728,8 @@ def instruction_for(preamble: str, relations, date: str) -> str:
         text = text + "\n" + CONFIG_SCHEMA_RULE
     if _rule_enabled("LEMMALOG_OBJECT_RULE"):
         text = text + "\n" + OBJECT_GRAMMAR_RULE
+    if _rule_enabled("LEMMALOG_VALUE_BOUNDARY_RULE"):
+        text = text + "\n" + VALUE_BOUNDARY_RULE
     # A/B knob (br-gx5.52 mode B): append EXTRA subject rules without touching the pinned
     # v1 text, so a run with the knob set and a run without it differ in exactly this line
     # and the comparison stays honest. Empty/unset -> byte-identical v1.
@@ -1308,6 +1326,21 @@ def _object_norm():
     return _OBJ_NORM
 
 
+def _source_formats():
+    """The sibling source-format boundary module (br-gx5.134.24), loaded by path."""
+    global _SOURCE_FORMATS
+    if _SOURCE_FORMATS is None:
+        import importlib.util
+        path = Path(__file__).with_name("source_formats.py")
+        spec = importlib.util.spec_from_file_location("_source_formats", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load the source-format boundary module from {path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _SOURCE_FORMATS = mod
+    return _SOURCE_FORMATS
+
+
 def object_in_transcript(obj: str, messages: list[dict]) -> bool:
     """Is this object present in the session text, under the SHARED normalization?
 
@@ -1384,7 +1417,11 @@ def gate_fact(fact: dict, messages: list[dict]) -> str:
     """Reason string when this fact must not be written, "" when it may."""
     if not gates_enabled():
         return ""
-    if not object_in_transcript(fact.get("object") or "", messages):
+    # br-gx5.134.31: the gate must see the PRE-REWRITE text when the filter sanitised or
+    # re-homed the object; requiring the stripped/cut note to appear verbatim refused
+    # the very text the re-homer just produced. Keep the original for presence only.
+    gate_obj = fact.get("_gate_object") or fact.get("object") or ""
+    if not object_in_transcript(gate_obj, messages):
         return "gate:object_not_in_transcript"
     relation = fact.get("relation") or ""
     lost = parse_loss_reason(relation, fact.get("object") or "")
@@ -1395,6 +1432,15 @@ def gate_fact(fact: dict, messages: list[dict]) -> str:
     return ""
 
 
+def _strip_gate_meta(fact: dict) -> dict:
+    """Never leak the private pre-rewrite gate field into kept facts or manifests."""
+    if "_gate_object" not in fact:
+        return fact
+    out = dict(fact)
+    out.pop("_gate_object", None)
+    return out
+
+
 def apply_gates(facts: list[dict], messages: list[dict]) -> tuple[list[dict], dict, list[dict]]:
     """Filter facts through both gates.
 
@@ -1402,7 +1448,7 @@ def apply_gates(facts: list[dict], messages: list[dict]) -> tuple[list[dict], di
     can show which line was refused and why. Off switch: `LEMMALOG_GATES=off`.
     """
     if not gates_enabled():
-        return list(facts), {}, []
+        return [_strip_gate_meta(f) for f in facts], {}, []
     kept: list[dict] = []
     rejects: dict[str, int] = {}
     rows: list[dict] = []
@@ -1410,9 +1456,9 @@ def apply_gates(facts: list[dict], messages: list[dict]) -> tuple[list[dict], di
         reason = gate_fact(fact, messages)
         if reason:
             rejects[reason] = rejects.get(reason, 0) + 1
-            rows.append(dict(fact, reason=reason))
+            rows.append(dict(_strip_gate_meta(fact), reason=reason))
         else:
-            kept.append(fact)
+            kept.append(_strip_gate_meta(fact))
     return kept, rejects, rows
 
 
@@ -1456,6 +1502,7 @@ def open_edges(store: Path, env: dict) -> dict[tuple[str, str], list[tuple[str, 
 #: importlib idiom the block uses), so there is exactly one Python definition of the rule.
 _FACTS_LIB = None
 _OBJ_NORM = None
+_SOURCE_FORMATS = None
 
 
 def _facts_lib():
@@ -1836,11 +1883,193 @@ def _drop_row(fact: dict, reason: str) -> dict:
     return row
 
 
+# ------------------------------------------------- br-gx5.180 attribution/staleness gates
+# The 2026-12-21 100-fact current-store audit (seed 20261221) found 8/100 wrong: 4 false
+# (misattributed commit, invented step index, stale default wording, template placeholder)
+# and 4 stale (counts/sizes/external list metadata true when asserted, contradicted now).
+# These two gates are the write-time answer: drop facts whose attribution is provably wrong
+# or whose value is a passing observation before they enter the store.
+
+_STALE_EXTERNAL_RELATIONS = frozenset({
+    "forks", "stars", "watchers", "subscribers", "followers", "open_issues", "open_pulls",
+    "issues", "pulls", "downloads",
+})
+_STALE_OBSERVATION_RE = re.compile(
+    r"(^|_)(count|total|tracked|index|indexed|size|bytes|chars|lines|rows|length|seq)($|_)"
+    r"|^(over|under)_[a-z0-9]+$", re.I)
+_STALE_NUMERIC_EXEMPT_RE = re.compile(
+    r"(limit|max|min|default|threshold|budget|timeout|interval|ttl|retention|cap|"
+    r"page_size|block_size)", re.I)
+_STALE_QUANTITY_RE = re.compile(
+    r"^[-+]?\d+(?:[\d\s.,]*\d)?\s*(?:%|ms|us|s|m|h|d|b|kb|mb|gb|tb|bytes?|chars?|"
+    r"lines?|rows?|days?|weeks?|months?|years?|hours?|minutes?|seconds?)?$", re.I)
+_STALE_UNIT_PREFIX_RE = re.compile(
+    r"^[-+]?\d+(?:\.\d+)?\s*(?:ms|us|s|m|h|d|days?|weeks?|months?|years?|hours?|"
+    r"minutes?|seconds?)\b", re.I)
+_PLACEHOLDER_WHY_RE = re.compile(r"\bok\s+why\s*$", re.I)
+_ATTRIBUTION_COMMIT_RE = re.compile(r"(commit|head)", re.I)
+_ATTRIBUTION_STEP_RE = re.compile(r"^step_(\d+)$", re.I)
+_ATTRIBUTION_STEP_LINE_RE = re.compile(r"(?m)^\s{0,3}(\d{1,2})[.)]\s+")
+_LOCAL_REPO_CACHE: dict | None = None
+_COMMIT_CHECK_CACHE: dict[tuple[str, str], bool] = {}
+_SKILL_DOC_CACHE: dict[str, object] = {}
+
+
+def _repo_roots() -> list[Path]:
+    override = os.environ.get("LEMMALOG_REPO_ROOT")
+    if override:
+        return [Path(override).expanduser()]
+    return [HOME / "Projects", HOME / ".hermes"]
+
+
+def _local_repos() -> dict[str, list[Path]]:
+    global _LOCAL_REPO_CACHE
+    if _LOCAL_REPO_CACHE is not None:
+        return _LOCAL_REPO_CACHE
+    repos: dict[str, list[Path]] = {}
+    for root in _repo_roots():
+        try:
+            if not root.is_dir():
+                continue
+            entries = [root, *sorted(root.iterdir())]
+        except OSError:
+            continue
+        for path in entries:
+            try:
+                if (path / ".git").exists():
+                    repos.setdefault(path.name.lower(), []).append(path)
+            except OSError:
+                continue
+    _LOCAL_REPO_CACHE = repos
+    return repos
+
+
+def _git_has_commit(path: Path, sha: str) -> bool:
+    key = (str(path), sha)
+    if key in _COMMIT_CHECK_CACHE:
+        return _COMMIT_CHECK_CACHE[key]
+    try:
+        proc = subprocess.run(["git", "-C", str(path), "cat-file", "-e", f"{sha}^{{commit}}"],
+                              capture_output=True, text=True, timeout=8)
+    except (OSError, subprocess.SubprocessError):
+        _COMMIT_CHECK_CACHE[key] = False
+        return False
+    _COMMIT_CHECK_CACHE[key] = proc.returncode == 0
+    return _COMMIT_CHECK_CACHE[key]
+
+
+def _commit_elsewhere(subject: str, sha: str) -> bool:
+    """True only when subject resolves to a local repo and sha lives in another repo."""
+    s = (subject or "").strip().lower()
+    repos = _local_repos()
+    if not s or "/" in s or " " in s:
+        return False
+    mine: list[Path] = []
+    exact = [paths for name, paths in repos.items()
+             if name == s or name.split(".")[0] == s]
+    if not exact:
+        return False  # subject is not a local repo (a host/person/service name)
+    for name, paths in repos.items():
+        if name == s or name.startswith(s + "-") or name.split(".")[0] == s:
+            mine.extend(paths)
+    if not mine:
+        return False
+    if any(_git_has_commit(path, sha) for path in mine):
+        return False
+    mine_set = set(mine)
+    for _name, paths in repos.items():
+        for path in paths:
+            if path in mine_set:
+                continue
+            if _git_has_commit(path, sha):
+                return True
+    return False
+
+
+def _skill_doc(subject: str) -> Path | None:
+    name = (subject or "").strip()
+    if name in _SKILL_DOC_CACHE:
+        return _SKILL_DOC_CACHE[name]  # type: ignore[return-value]
+    found: Path | None = None
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,60}", name):
+        override = os.environ.get("LEMMALOG_SKILL_ROOT")
+        roots = ([Path(override).expanduser()] if override
+                 else [HOME / ".hermes" / "skills", HOME / "Projects" / "lemmalog" / "skills"])
+        for root in roots:
+            try:
+                direct = root / name / "SKILL.md"
+                if direct.is_file():
+                    found = direct
+                    break
+                if root.is_dir():
+                    match = next(iter(root.glob(f"**/{name}/SKILL.md")), None)
+                    if match is not None and match.is_file():
+                        found = match
+                        break
+            except OSError:
+                continue
+    _SKILL_DOC_CACHE[name] = found
+    return found
+
+
+def attribution_reason(fact: dict) -> str:
+    """br-gx5.180: provable misattribution — commit in another repo, nonexistent step."""
+    rel = str(fact.get("relation") or "").strip()
+    obj = str(fact.get("object") or "").strip()
+    subj = str(fact.get("subject") or "").strip()
+    step = _ATTRIBUTION_STEP_RE.match(rel)
+    if step:
+        doc = _skill_doc(subj)
+        if doc is not None:
+            try:
+                text = doc.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            nums = [int(m.group(1)) for m in _ATTRIBUTION_STEP_LINE_RE.finditer(text)]
+            if nums and int(step.group(1)) > max(nums):
+                return "attribution_step_out_of_range"
+    if _ATTRIBUTION_COMMIT_RE.search(rel):
+        first = obj.split()[0].strip("`'\"") if obj.split() else ""
+        if re.fullmatch(r"[0-9a-fA-F]{7,40}", first) and _commit_elsewhere(subj, first.lower()):
+            return "attribution_commit_elsewhere"
+    return ""
+
+
+def staleness_reason(fact: dict) -> str:
+    """br-gx5.180: passing observations (counts/sizes/external list state) are durability
+    failures, not durable facts; a numeric slot with trailing prose is malformed."""
+    rel = str(fact.get("relation") or "").strip()
+    obj = str(fact.get("object") or "").strip()
+    subj = str(fact.get("subject") or "")
+    if rel.lower() in _STALE_EXTERNAL_RELATIONS:
+        return "stale_external_state"
+    if is_numeric_slot(rel, subj):
+        if _STALE_UNIT_PREFIX_RE.match(obj) and not _STALE_QUANTITY_RE.match(obj):
+            return "stale_slot_shape"
+        return ""
+    if _STALE_NUMERIC_EXEMPT_RE.search(rel) or _STALE_NUMERIC_EXEMPT_RE.search(subj):
+        return ""
+    if _STALE_OBSERVATION_RE.search(rel) and _STALE_QUANTITY_RE.match(obj):
+        return "stale_observation"
+    return ""
+
+
+def placeholder_reason(fact: dict) -> str:
+    """Reject a template escape-hatch placeholder (`<tool> ok why`) outside notes."""
+    if str(fact.get("relation") or "").strip() in NOTE_CLASS_RELATIONS:
+        return ""
+    obj = str(fact.get("object") or "").strip()
+    if len(obj.split()) >= 2 and _PLACEHOLDER_WHY_RE.search(obj):
+        return "placeholder_object"
+    return ""
+
+
 def _filter_facts(parsed: list[dict], declared, allow: set[str], deny: set[str],
                   rehomed: dict[str, int] | None = None,
                   sanitized: dict | None = None,
                   prose_rehomed: dict | None = None,
                   table_cells: set[str] | None = None,
+                  source_fields: list[tuple[str, str]] | None = None,
                   ) -> tuple[list[dict], list[dict]]:
     """Parse-then-filter (never filter the prompt): every rejected candidate carries a reason.
 
@@ -1932,6 +2161,18 @@ def _filter_facts(parsed: list[dict], declared, allow: set[str], deny: set[str],
         if not subject_allowed(fact["subject"], allow, deny):
             drops.append(_drop_row(fact, "subject_not_allowed"))
             continue
+        attribution = attribution_reason(fact)
+        if attribution:
+            drops.append(_drop_row(fact, attribution))
+            continue
+        stale = staleness_reason(fact)
+        if stale:
+            drops.append(_drop_row(fact, stale))
+            continue
+        placeholder = placeholder_reason(fact)
+        if placeholder:
+            drops.append(_drop_row(fact, placeholder))
+            continue
         if (fact["relation"] in COMPONENT_RELATIONS
                 and fact["subject"].strip().lower() in GENERIC_SUBJECTS):
             drops.append(_drop_row(fact, "generic_subject_component_fact"))
@@ -1959,12 +2200,13 @@ def _filter_facts(parsed: list[dict], declared, allow: set[str], deny: set[str],
                                 "before": object_before, "after": note}
                 # Always `note_cut`: a 9-12-word object cannot land whole, so what is stored is
                 # a prefix by construction (br-gx5.44).
-                fact = dict(fact, relation=NOTE_CUT_RELATION, object=note)
+                fact = dict(fact, relation=NOTE_CUT_RELATION, object=note,
+                            _gate_object=object_before)
                 obj_problem = None
         elif obj_problem == "punctuation_in_spaced_name" and grammar not in PRESERVED_GRAMMARS:
             candidate = salvage_trailing_token(object_before) or sanitize_entity(object_before)
             if candidate and entity_problem(candidate) is None:
-                fact = dict(fact, object=candidate)
+                fact = dict(fact, object=candidate, _gate_object=object_before)
                 rescues.append(("object", object_before, candidate))
                 obj_problem = None
         if obj_problem is None:
@@ -2015,6 +2257,17 @@ def _filter_facts(parsed: list[dict], declared, allow: set[str], deny: set[str],
                      or PAST_TENSE_RE.match(str(fact["object"]).strip()))):
             rehomed_from = fact["relation"]
             fact = dict(fact, relation=NOTE_RELATION)
+        # br-gx5.134.24: a prose value that is only a strict prefix of a source-format
+        # field (bead title/git subject/table cell/systemctl line) was cut by the
+        # extractor before the source delimiter; refuse it rather than storing a
+        # value-boundary lie. Check the pre-rewrite text so engine re-homes are not
+        # mislabelled as extractor truncations.
+        if source_fields:
+            boundary = _source_formats().boundary_problem(
+                str(fact.get("_gate_object") or object_before or ""), source_fields)
+            if boundary:
+                drops.append(_drop_row(fact, boundary))
+                continue
         survivors.append({"fact": fact, "rescues": rescues,
                           "prose_rehome": prose_rehome, "rehomed_from": rehomed_from})
 
@@ -2545,6 +2798,13 @@ def future_ts_problem(ts, msg_ts=None, now=None, tolerance=None) -> str | None:
 DEFAULT_WRITE_POLICY = {"enabled": True, "write_mode": "assert",
                         "min_confidence": 0.0, "writes_require_approval": False}
 
+
+def _effective_write_mode(policy: dict) -> str:
+    """The mode a run actually applies: approval forces the propose path (br-gx5.169)."""
+    if policy.get("write_mode") == "propose" or policy.get("writes_require_approval"):
+        return "propose"
+    return str(policy.get("write_mode") or "assert")
+
 _WRITE_POLICY_WARNED: set[str] = set()
 
 
@@ -2868,24 +3128,41 @@ def drop_below_confidence(groups: dict[int, list[dict]], minimum: float,
     return kept, dropped
 
 
+PROPOSALS_NAME = "proposals.jsonl"
+
+
+def _proposals_path(env: dict) -> Path:
+    return Path(env["store"]).parent / "curation" / PROPOSALS_NAME
+
+
 def propose_groups(env: dict, groups: dict[int, list[dict]],
                    *, limit: int | None = None) -> int:
     """Append one proposals.jsonl row per fact; returns the number of rows written."""
     store = Path(env["store"])
-    path = store.parent / "curation" / "proposals.jsonl"
+    path = _proposals_path(env)
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = 0
     ordered = sorted(groups)[:limit] if limit else sorted(groups)
-    with path.open("a", encoding="utf-8") as fh:
-        for ts in ordered:
-            for fact in groups[ts]:
-                fh.write(json.dumps({
-                    "ts": ts, "subject": fact["subject"], "relation": fact["relation"],
-                    "object": fact["object"],
-                    "confidence": fact.get("confidence", CONFIDENCE),
-                    "origin": "capture", "written_at": int(time.time()),
-                }, sort_keys=True) + "\n")
-                rows += 1
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(lock_path, "a+")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        with path.open("a", encoding="utf-8") as fh:
+            for ts in ordered:
+                for fact in groups[ts]:
+                    fh.write(json.dumps({
+                        "ts": ts, "subject": fact["subject"], "relation": fact["relation"],
+                        "object": fact["object"],
+                        "confidence": fact.get("confidence", CONFIDENCE),
+                        "origin": "capture", "written_at": int(time.time()),
+                    }, sort_keys=True) + "\n")
+                    rows += 1
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fh.close()
     return rows
 
 
@@ -2900,6 +3177,201 @@ def observe_batch(env: dict, ts: int, batch: list[dict]) -> tuple[bool, dict, di
         return False, {}, {}, (proc.stderr or "").strip()[:200]
     counts, dropped = parse_observe_report(proc.stdout)
     return True, counts, {text: why for text, why in dropped}, ""
+
+
+def _proposal_fact(row: dict) -> tuple[dict | None, str]:
+    """Validate one proposals.jsonl row into a filtered-shaped fact (br-gx5.168)."""
+    subj = str(row.get("subject") or "").strip()
+    rel = str(row.get("relation") or "").strip()
+    obj = str(row.get("object") or "").strip()
+    if not (subj and rel and obj):
+        return None, "missing_fields"
+    try:
+        ts = int(row.get("ts"))
+    except (TypeError, ValueError):
+        return None, "invalid_ts"
+    conf = _fact_confidence(row.get("confidence"))
+    return {"line": f"{subj} --{rel}[{conf:.2f}]--> {obj}", "subject": subj,
+            "relation": rel, "object": obj, "confidence": conf, "ts": ts,
+            "origin": str(row.get("origin") or "capture")}, ""
+
+
+def _rewrite_lines(path: Path, lines: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for line in lines:
+                fh.write(line.rstrip("\n") + "\n")
+    finally:
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def apply_proposals(env: dict | None = None, *, dry_run: bool = False,
+                    limit: int | None = None, now: float | None = None) -> dict:
+    """Validate and observe pending ``curation/proposals.jsonl`` rows (br-gx5.168).
+
+    The reader for the propose write path: every pending row goes through the SAME
+    ``_filter_facts`` gates (subject/relation/object validation, secret policy, attribution
+    and staleness gates, min_confidence) and is written with ``observe --ts`` in timestamp
+    groups, exactly like the sweep's write seam. Valid rows leave the pending file; applied
+    and no-op rows are appended to ``proposals.log.jsonl``; rejected rows are logged there
+    and in ``proposals.rejected.jsonl`` so a refusal is visible rather than silently parked.
+    A failed observe keeps its row for retry. Never touches the provider.
+    """
+    env = {**paths(), **(env or {})}
+    store = Path(env["store"])
+    path = _proposals_path(env)
+    now = time.time() if now is None else float(now)
+    result = {"status": "ok", "reason": "", "path": str(path), "read": 0,
+              "applied": 0, "noop": 0, "rejected": 0, "would_apply": 0,
+              "proposed": 0, "facts_written": 0, "retained": 0, "dry_run": bool(dry_run),
+              "rows": []}
+    if not path.exists():
+        result["reason"] = "no_proposals"
+        return result
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(lock_path, "a+")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        all_lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        result["read"] = len(all_lines)
+        work_lines = all_lines[:int(limit)] if limit else all_lines
+        untouched = all_lines[len(work_lines):]
+        policy = write_policy(env)
+        min_confidence = float(policy.get("min_confidence") or 0.0)
+        declared = declared_relations(env["store"], env) if store.exists() else set()
+        allow = load_word_list(env["allow"])
+        deny = load_word_list(env["deny"])
+        entries: list[dict] = []
+        groups: dict[int, list[tuple[dict, dict]]] = {}
+        for raw in work_lines:
+            entry = {"raw": raw, "subject": "", "relation": "", "object": "", "ts": None,
+                     "result": "", "reason": ""}
+            entries.append(entry)
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                entry.update(result="rejected", reason="unparseable_line")
+                continue
+            if not isinstance(row, dict):
+                entry.update(result="rejected", reason="not_an_object")
+                continue
+            entry.update(subject=str(row.get("subject") or ""),
+                         relation=str(row.get("relation") or ""),
+                         object=str(row.get("object") or ""), ts=row.get("ts"))
+            fact, why = _proposal_fact(row)
+            if why:
+                entry.update(result="rejected", reason=why)
+                continue
+            future = future_ts_problem(fact["ts"], None, now=now)
+            if future:
+                entry.update(result="rejected", reason=future)
+                continue
+            if float(fact.get("confidence", CONFIDENCE)) + 1e-9 < min_confidence:
+                entry.update(result="rejected", reason="below_min_confidence")
+                continue
+            kept, drops = _filter_facts([fact], declared, allow, deny)
+            if not kept:
+                reason = str((drops[0].get("reason") if drops else "filtered"))
+                entry.update(result="rejected", reason=reason)
+                continue
+            fact = kept[0]
+            fact["ts"] = int(entry["ts"])
+            entry["fact"] = fact
+            entry["result"] = "pending"
+            groups.setdefault(int(entry["ts"]), []).append((entry, fact))
+        result["proposed"] = sum(1 for e in entries if e["result"] == "pending")
+        if dry_run:
+            for entry in entries:
+                if entry["result"] == "pending":
+                    entry["result"] = "would_apply"
+            result["would_apply"] = result["proposed"]
+            result["rejected"] = sum(1 for e in entries if e["result"] == "rejected")
+            result["rows"] = [{k: v for k, v in e.items() if k not in ("raw", "fact")}
+                              for e in entries]
+            result["reason"] = "dry_run"
+            return result
+        for ts in sorted(groups):
+            open_map = open_edges(store, env) if store.exists() else {}
+            batch: list[dict] = []
+            planned: list[tuple[dict, dict, str, str]] = []
+            for entry, fact in groups[ts]:
+                slot = (fact["subject"], fact["relation"])
+                open_rows = open_map.get(slot) or []
+                newest = max(open_rows or [(None, -1)], key=lambda t: t[1])
+                if not relation_verdict(fact["relation"], declared)[0]:
+                    if any(obj == fact["object"] for obj, _ in open_rows):
+                        planned.append((entry, fact, "noop", "already_current"))
+                    else:
+                        batch.append(fact)
+                        planned.append((entry, fact, "applied", ""))
+                    continue
+                if ts < newest[1]:
+                    planned.append((entry, fact, "rejected", "older_than_open_edge"))
+                    continue
+                if newest[0] == fact["object"]:
+                    planned.append((entry, fact, "noop", "already_current"))
+                    continue
+                batch.append(fact)
+                planned.append((entry, fact, "applied", ""))
+            if not batch:
+                for entry, _fact, kind, reason in planned:
+                    entry.update(result=kind, reason=reason)
+                continue
+            ok, counts, dropped_by_line, error = observe_batch(env, ts, batch)
+            if not ok:
+                for entry, _fact, kind, _reason in planned:
+                    if kind == "applied":
+                        entry.update(result="failed", reason=error or "observe_failed")
+                continue
+            for entry, fact, kind, reason in planned:
+                if kind == "applied" and fact["line"].strip() in dropped_by_line:
+                    entry.update(result="rejected",
+                                 reason="store:" + dropped_by_line[fact["line"].strip()])
+                else:
+                    entry.update(result=kind, reason=reason)
+            result["facts_written"] += int(counts.get("added", 0)) + int(counts.get("updated", 0))
+        log_path = path.parent / "proposals.log.jsonl"
+        rejected_path = path.parent / "proposals.rejected.jsonl"
+        keep: list[str] = []
+        with log_path.open("a", encoding="utf-8") as log_fh, \
+                rejected_path.open("a", encoding="utf-8") as rej_fh:
+            for entry in entries:
+                status = entry["result"] or "failed"
+                if status == "pending":
+                    status = "failed"
+                row = {"at": int(now), "subject": entry["subject"],
+                       "relation": entry["relation"], "object": entry["object"],
+                       "ts": entry["ts"], "result": status, "reason": entry["reason"]}
+                log_fh.write(json.dumps(row, sort_keys=True) + "\n")
+                if status == "rejected":
+                    rej_fh.write(json.dumps(row, sort_keys=True) + "\n")
+                if status in ("applied", "noop", "rejected"):
+                    if status == "applied":
+                        result["applied"] += 1
+                    elif status == "noop":
+                        result["noop"] += 1
+                    else:
+                        result["rejected"] += 1
+                else:
+                    keep.append(entry["raw"])
+        keep.extend(untouched)
+        _rewrite_lines(path, keep)
+        result["retained"] = len(keep)
+        result["rows"] = [{k: v for k, v in e.items() if k not in ("raw", "fact")}
+                          for e in entries]
+        if any(e["result"] == "failed" for e in entries):
+            result.update(status="partial", reason="observe_failed")
+        return result
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fh.close()
 
 
 def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force: bool = False,
@@ -3006,6 +3478,7 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     if source not in ALLOWED_SOURCES:
         return finish("skipped", "source_not_allowed")
     policy = write_policy(env)
+    result["write_mode"] = _effective_write_mode(policy)
     for warning in policy.get("warnings") or []:
         result.setdefault("warnings", []).append(warning)
     if not policy["enabled"] or policy["write_mode"] == "off":
@@ -3069,7 +3542,8 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
             result["retry_at"] = _session_retry_at(state, session_id)
             return finish("skipped", blocked)
         if _already_swept(state, session_id, stamp,
-                          manifest_hash=_manifest_transcript_hash(env, session_id)):
+                          manifest_hash=_manifest_transcript_hash(env, session_id),
+                          write_mode=result["write_mode"]):
             result["bytes_hash"] = stamp
             return finish("skipped", "already_swept")
     if elapsed() > budget:
@@ -3252,9 +3726,12 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     rehomed: dict[str, int] = {}
     sanitized_stats: dict = {}
     prose_rehomed: dict = {}
+    source_fields = _source_formats().source_format_fields(transcript or evidence)
     kept, drops = _filter_facts(parsed, declared, allow, deny, rehomed=rehomed,
                                 sanitized=sanitized_stats, prose_rehomed=prose_rehomed,
-                                table_cells=table_cell_objects(transcript))
+                                table_cells=table_cell_objects(transcript),
+                                source_fields=source_fields)
+    result["source_format_coverage"] = _source_formats().coverage(transcript or evidence)
     # br-gx5.134.25/.32: one row per (session, subject, relation, object). Reported as its own
     # bucket so a collapsed candidate never reads as a fact and never disappears silently.
     kept, duplicate_rows = dedupe_kept(kept)
@@ -3361,6 +3838,7 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
                            for f in items] + refused
         result["facts_written"] = 0
         result["proposed"] = count
+        result["write_mode"] = "propose"
         return finish("ok", "propose_mode")
 
     # ---- snapshot the store, then write. The lock is held for the COPY only.
@@ -3823,6 +4301,8 @@ def _write_manifest(env: dict, session_id: str, result: dict, session: dict,
         # under the same name: a re-home is a rescue, never a silent rewrite.
         "rehomed_prose": result.get("rehomed_prose", 0),
         "rehomed_prose_rows": result.get("rehomed_prose_rows", []),
+        # br-gx5.134.24: per-source-format delimiter coverage (lines seen in the transcript)
+        "source_format_coverage": result.get("source_format_coverage") or {},
         "warnings": result.get("warnings", []),
         "confidence": CONFIDENCE,
         "transcript_hash": stamp,
@@ -3986,16 +4466,25 @@ def _write_state(env: dict, result: dict, session_id: str) -> None:
         skips[result["source"]] = int(skips.get(result["source"], 0)) + 1
     if result.get("status") in ("ok", "dry_run") and result.get("facts"):
         prev = sessions.get(session_id) or {}
+        proposed = int(result.get("proposed") or 0)
+        pending_approval = bool(proposed) and not int(result.get("facts_written") or 0)
         sessions[session_id] = {
             "facts": int(prev.get("facts", 0) if prev.get("day") == today else 0)
                      + int(result.get("facts_written", 0)),
             "day": today,
             "started_at": result.get("started_at"),
             "status": result.get("status"),
+            # br-gx5.169: the mode that produced this record, the proposal count and its
+            # pending-approval status travel with it: a propose run is not a written answer
+            # and `_already_swept` must re-sweep it after the policy switches to assert.
+            "write_mode": str(result.get("write_mode") or ""),
+            "proposed": proposed,
+            "pending_approval": pending_approval,
             # A run that BILLED has already produced its best answer for this exact content:
             # re-queueing it pays again and answers the same (br-gx5.60). Retry is for failures
-            # that were never charged; `--force` still re-sweeps deliberately.
-            "paid": bool(result.get("provider_calls")),
+            # that were never charged; `--force` still re-sweeps deliberately. A proposal-only
+            # run is not paid-answered because it wrote no edge.
+            "paid": bool(result.get("provider_calls")) and not pending_approval,
             "hash": result.get("bytes_hash") or prev.get("hash", ""),
         }
     elif bool(result.get("provider_calls")):
@@ -4011,6 +4500,7 @@ def _write_state(env: dict, result: dict, session_id: str) -> None:
             "status": result.get("status") or "error",
             "reason": result.get("reason") or "",
             "class": result.get("reason") or "unknown",
+            "write_mode": str(result.get("write_mode") or ""),
             "parsed_candidates": int(result.get("parsed_candidates") or 0),
             "finish_reason": str(result.get("finish_reason") or ""),
             # Paid CALLS, not runs: the facts-only re-ask is the second attempt on the same
@@ -4189,7 +4679,8 @@ def _manifest_transcript_hash(env: dict, session_id: str) -> str:
 
 
 def _already_swept(state: dict, session_id: str, stamp: str,
-                   *, manifest_hash: str | None = None) -> bool:
+                   *, manifest_hash: str | None = None,
+                   write_mode: str | None = None) -> bool:
     """True when this exact content has already had its answer.
 
     `status == "ok"` alone is not enough: a run that BILLED and then decided there was nothing
@@ -4202,6 +4693,11 @@ def _already_swept(state: dict, session_id: str, stamp: str,
     manifest carries the transcript hash. When the state record's hash is empty, fall back to
     the manifest's `transcript_hash` so a settled answer is not counted eligible forever; the
     paid/non-retryable verdict below still decides whether it is answered.
+
+    br-gx5.169: a record written by one write mode (e.g. `propose`, which wrote candidates
+    only) is not an answer for a different mode (`assert`, which writes edges). When both the
+    record's mode and the caller's current mode are known and differ, the session is
+    eligible again so the switch re-sweeps it.
     """
     rec = (state.get("sessions") or {}).get(session_id) or {}
     if not rec:
@@ -4211,6 +4707,11 @@ def _already_swept(state: dict, session_id: str, stamp: str,
         recorded = str(manifest_hash)
     if recorded != stamp:
         return False
+    recorded_mode = str(rec.get("write_mode") or "")
+    if write_mode and recorded_mode and recorded_mode != str(write_mode):
+        return False
+    if rec.get("pending_approval") and not recorded_mode and write_mode is None:
+        return False  # legacy/caller-less read must not treat a proposal set as written
     if rec.get("status") == "ok":
         return True
     # Paid, but one re-ask is still owed: not answered yet (br-gx5.92). Every other paid
@@ -4226,8 +4727,15 @@ def manifest_answer(env: dict, session_id: str, stamp: str) -> bool:
     `_already_swept` says whether it answered. br-gx5.179: a state record with an empty
     hash falls back to the manifest's own transcript hash.
     """
+    write_mode = None
+    if env and ("store" in env or "hermes_home" in env):
+        try:
+            write_mode = _effective_write_mode(write_policy(env))
+        except Exception:  # noqa: BLE001 — a broken config must not freeze reconcile
+            write_mode = None
     return _already_swept(_read_state(env), session_id, stamp,
-                          manifest_hash=_manifest_transcript_hash(env, session_id))
+                          manifest_hash=_manifest_transcript_hash(env, session_id),
+                          write_mode=write_mode)
 
 
 def _session_retry_at(state: dict, session_id: str) -> float:
@@ -4299,6 +4807,10 @@ def pending_counts(env: dict, state: dict | None = None) -> dict:
     floor looked like a backlog while only a handful were actionable (br-gx5.20).
     """
     state = _read_state(env) if state is None else state
+    try:
+        write_mode = _effective_write_mode(write_policy(env))
+    except Exception:  # noqa: BLE001 — never let a config read break the count
+        write_mode = None
     mark = read_high_water(env)
     floor = mark.get("floor_ts")
     marked = mark.get("sessions") or {}
@@ -4316,7 +4828,8 @@ def pending_counts(env: dict, state: dict | None = None) -> dict:
                 session = None
             if session and _already_swept(state, sid,
                                           _transcript_hash(session.get("messages") or []),
-                                          manifest_hash=_manifest_transcript_hash(env, sid)):
+                                          manifest_hash=_manifest_transcript_hash(env, sid),
+                                          write_mode=write_mode):
                 continue
         max_msg_id = int(row["max_msg_id"] or 0)
         if max_msg_id > 0 and max_msg_id <= int((marked.get(sid) or {}).get("max_msg_id") or 0):
@@ -4372,6 +4885,12 @@ def main(argv=None) -> int:
     ap.add_argument("--hook", action="store_true", help="read the shell-hook payload on stdin")
     ap.add_argument("--hook-file", help="same as --hook, from a file (for the detached child)")
     ap.add_argument("--pending", action="store_true", help="print the eligibility count as JSON")
+    ap.add_argument("--apply-proposals", action="store_true",
+                    help="validate and observe pending curation/proposals.jsonl rows")
+    ap.add_argument("--proposals-dry-run", action="store_true",
+                    help="with --apply-proposals: validate only, write nothing")
+    ap.add_argument("--proposals-limit", type=int, default=None,
+                    help="with --apply-proposals: process at most N pending rows")
     ap.add_argument("--print-reviewer-instruction", action="store_true",
                     help="print the mid-session reviewer instruction and exit")
     ap.add_argument("--explain", metavar="SESSION",
@@ -4415,6 +4934,14 @@ def main(argv=None) -> int:
     if args.pending:
         print(json.dumps(pending_counts(env)))
         return 0
+    if args.apply_proposals or args.proposals_dry_run:
+        out = apply_proposals(env, dry_run=args.proposals_dry_run,
+                              limit=args.proposals_limit)
+        print(json.dumps({k: out[k] for k in ("status", "reason", "read", "applied", "noop",
+                                              "rejected", "would_apply", "proposed",
+                                              "facts_written", "retained", "path")},
+                         sort_keys=True))
+        return 0 if out["status"] in ("ok", "skipped") else 1
     if args.print_reviewer_instruction:
         print(REVIEW_INSTRUCTION)
         return 0

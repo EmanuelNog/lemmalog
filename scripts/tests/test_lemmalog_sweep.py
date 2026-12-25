@@ -3540,3 +3540,259 @@ def test_x1_truncated_retry_does_not_beat_a_quote_compliant_reply(sweep, env, tm
     assert res["truncated_retry"] is True
     assert res["quoted_facts"] == 2 and res["no_quote"] == 0, res
     assert res["facts_written"] == 2, res.get("drops")
+
+
+# ------------------- br-gx5.134.31: gate sees pre-rewrite text for re-homed/sanitised notes
+def test_br_gx513431_rehomed_prose_passes_the_presence_gate(sweep, gates_on):
+    raw = "filter is answering again: filter-only chain restored, plain resolvers removed"
+    parsed = sweep.parse_facts(f"filter --status--> {raw}")
+    kept, drops = sweep._filter_facts(parsed, set(), set(), set(), prose_rehomed={})
+    assert len(kept) == 1 and kept[0]["relation"] == "note_cut", (kept, drops)
+    assert kept[0]["_gate_object"] == raw
+    msgs = [{"role": "assistant", "content": raw}]
+    gated, rejects, rows = sweep.apply_gates(kept, msgs)
+    assert gated and not rejects, (gated, rejects, rows)
+    assert gated[0]["object"] == kept[0]["object"]
+    assert "_gate_object" not in gated[0], "private pre-rewrite field must not leak"
+    assert rows == []
+
+
+def test_br_gx513431_sanitised_object_gates_on_the_original_text(sweep, gates_on):
+    raw = "publickey,password on vps1"
+    parsed = sweep.parse_facts(f"svc --note--> {raw}")
+    kept, drops = sweep._filter_facts(parsed, set(), set(), set())
+    assert len(kept) == 1 and kept[0]["object"] != raw, (kept, drops)
+    assert kept[0]["_gate_object"] == raw
+    msgs = [{"role": "assistant", "content": f"ssh key: {raw}"}]
+    gated, rejects, _ = sweep.apply_gates(kept, msgs)
+    assert gated and not rejects and "_gate_object" not in gated[0]
+
+
+def test_br_gx513431_rewritten_text_absent_from_transcript_still_refused(sweep, gates_on):
+    parsed = sweep.parse_facts("svc --note--> publickey,password on vps1")
+    kept, _ = sweep._filter_facts(parsed, set(), set(), set())
+    gated, rejects, rows = sweep.apply_gates(kept, [{"role": "user", "content": "unrelated"}])
+    assert gated == [] and rejects == {"gate:object_not_in_transcript": 1}
+    assert rows and "_gate_object" not in rows[0]
+
+
+# ------------------- br-gx5.134.24: source-format value delimiters
+def test_br_gx513424_delimiters_are_recorded_per_source_format(sweep):
+    sf = sweep._source_formats()
+    assert set(sf.SOURCE_DELIMITERS) == {"bead_dump", "git_log", "table", "systemctl"}
+    assert sf.SOURCE_DELIMITERS["bead_dump"]["delimiter"] == "\n"
+    assert sf.SOURCE_DELIMITERS["git_log"]["delimiter"] == "\n\n"
+    assert sf.SOURCE_DELIMITERS["table"]["delimiter"] == "|"
+    assert sf.SOURCE_DELIMITERS["systemctl"]["delimiter"] == "\n"
+    assert "end of line" in sf.SOURCE_DELIMITERS["bead_dump"]["ends_at"]
+    assert "column separator" in sf.SOURCE_DELIMITERS["table"]["ends_at"]
+
+
+def test_br_gx513424_value_boundary_rule_is_appended_and_switchable(sweep, monkeypatch):
+    monkeypatch.delenv("LEMMALOG_VALUE_BOUNDARY_RULE", raising=False)
+    text = sweep.instruction_for("BASE {rels} {date} {turns}", ["port"], "2026-12-25")
+    assert "VALUE BOUNDARIES" in text
+    for token in ("bead dump", "git log", "table row", "systemctl", "column separator"):
+        assert token in text, token
+    monkeypatch.setenv("LEMMALOG_VALUE_BOUNDARY_RULE", "off")
+    off = sweep.instruction_for("BASE {rels} {date} {turns}", ["port"], "2026-12-25")
+    assert "VALUE BOUNDARIES" not in off
+
+
+def test_br_gx513424_boundary_problem_catches_each_format_without_eating_short_keys(sweep):
+    sf = sweep._source_formats()
+    lines = [
+        "  chk-j3si.70                  open        P1 def=           asg=-              "
+        "Rotate AMO API key+secret (leaked into session transcript; scrubbed from DB/exports; values sti",
+        '0c9dc949 Revert "soul: feng shui section in nine beats, no lost thoughts"',
+        "| alpha beta gamma delta | other cell |",
+        "svc.service loaded active running Very long description of the service value",
+        "max_hints: 5",
+    ]
+    fields = sf.source_format_fields([{"content": "\n".join(lines)}])
+    assert sf.boundary_problem("Rotate AMO API key+secret", fields) == \
+        "value_boundary_truncated:bead_dump"
+    assert sf.boundary_problem("Revert soul feng shui section in nine beats", fields) == \
+        "value_boundary_truncated:git_log"
+    assert sf.boundary_problem("alpha beta gamma", fields) == "value_boundary_truncated:table"
+    assert sf.boundary_problem("Very long description", fields) == \
+        "value_boundary_truncated:systemctl"
+    assert sf.boundary_problem("max_hints: 5", fields) == ""
+    assert sf.boundary_problem("alpha | beta gamma", fields) == "value_boundary_crosses:table"
+
+
+def test_br_gx513424_filter_refuses_a_pre_delimiter_cut_and_keeps_inbounds_rows(sweep):
+    sf = sweep._source_formats()
+    transcript = [{"content": "\n".join([
+        "  chk-j3si.70                  open        P1 def=           asg=-              "
+        "Rotate AMO API key+secret (leaked into session transcript; scrubbed from DB/exports; values sti",
+        "  chk-zsdmq                    open        P3 def=           asg=-              "
+        "storefront DNS record missing",
+    ])}]
+    fields = sf.source_format_fields(transcript)
+    parsed = sweep.parse_facts(
+        "chk-j3si.70 --title--> Rotate AMO API key+secret\n"
+        "chk-zsdmq --title--> storefront DNS record missing")
+    kept, drops = sweep._filter_facts(parsed, set(), set(), set(), source_fields=fields)
+    assert [f["object"] for f in kept] == ["storefront DNS record missing"]
+    assert [d["reason"] for d in drops] == ["value_boundary_truncated:bead_dump"]
+
+
+def test_br_gx513424_coverage_and_manifest_report_the_formats_seen(sweep, env, tmp_path):
+    sf = sweep._source_formats()
+    cov = sf.coverage([{"content": "\n".join([
+        "| a | b |",
+        "| c | d |",
+        "Active: active (running) since now",
+        "0c9dc949 Revert something in the transcript",
+    ])}])
+    assert cov["table"] == 2 and cov["systemctl"] == 1 and cov["git_log"] == 1
+    result = {"source_format_coverage": cov}
+    assert result["source_format_coverage"]["bead_dump"] == 0
+
+
+# --------------------------------------------------- br-gx5.168: proposals apply path
+def _proposals_file(env):
+    return env["store"].parent / "curation" / "proposals.jsonl"
+
+
+def test_br_gx5168_proposals_apply_validates_and_observes(sweep, env, tmp_path):
+    make_db(env["db"], [base_session()])
+    home = home_with_toggles(tmp_path, "  lemmalog_factgen_write_mode: propose\n")
+    first = sweep.run_sweep("s1", extractor=FakeExtractor("svc --port--> 8080"),
+                            env={**env, "hermes_home": str(home)})
+    assert first["reason"] == "propose_mode" and first["proposed"] == 1
+    assert current(env["store"]) == set()
+    out = sweep.apply_proposals({**env, "hermes_home": str(home)})
+    assert out["status"] == "ok" and out["applied"] == 1 and out["proposed"] == 1, out
+    assert current(env["store"]) == {("svc", "port", "8080")}
+    assert _proposals_file(env).read_text().strip() == ""
+    again = sweep.apply_proposals({**env, "hermes_home": str(home)})
+    assert again["applied"] == 0 and again["read"] == 0, again
+
+
+def test_br_gx5168_proposals_apply_rejects_gate_failures(sweep, env, tmp_path):
+    home = home_with_toggles(tmp_path, "  lemmalog_factgen_write_mode: propose\n")
+    path = _proposals_file(env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"ts": 1500, "subject": "lemmalog-memory", "relation": "history_hint_commit",
+         "object": "8020c72", "confidence": 0.4},
+        {"ts": int(time.time()) + 3600, "subject": "svc", "relation": "port",
+         "object": "8080", "confidence": 0.4},
+        {"ts": 1500, "subject": "Alex", "relation": "port", "object": "8080",
+         "confidence": 0.4},
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot-json\n")
+    out = sweep.apply_proposals({**env, "hermes_home": str(home)})
+    assert out["status"] == "ok" and out["applied"] == 0 and out["rejected"] == 4, out
+    reasons = {r["reason"] for r in out["rows"]}
+    assert "attribution_commit_elsewhere" in reasons
+    assert "future_timestamp" in reasons and "subject_not_allowed" in reasons
+    assert "unparseable_line" in reasons
+    assert current(env["store"]) == set()
+    assert path.read_text().strip() == ""
+    rejected = (path.parent / "proposals.rejected.jsonl").read_text().splitlines()
+    assert len(rejected) == 4
+
+
+def test_br_gx5168_proposals_apply_dry_run_writes_nothing(sweep, env, tmp_path):
+    home = home_with_toggles(tmp_path, "  lemmalog_factgen_write_mode: propose\n")
+    path = _proposals_file(env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"ts": 1500, "subject": "svc", "relation": "port",
+                                "object": "8080", "confidence": 0.4}) + "\n")
+    out = sweep.apply_proposals({**env, "hermes_home": str(home)}, dry_run=True)
+    assert out["would_apply"] == 1 and out["applied"] == 0, out
+    assert path.read_text().strip()
+    assert current(env["store"]) == set()
+
+
+# --------------------------------------------------- br-gx5.169: write_mode on records
+def test_br_gx5169_propose_record_is_pending_and_reswept_after_switch(sweep, env, tmp_path):
+    make_db(env["db"], [base_session()])
+    home = home_with_toggles(tmp_path, "  lemmalog_factgen_write_mode: propose\n")
+    first = sweep.run_sweep("s1", extractor=FakeExtractor("svc --port--> 8080"),
+                            env={**env, "hermes_home": str(home)})
+    assert first["status"] == "ok" and first["reason"] == "propose_mode"
+    state = json.loads((env["dir"] / "state.json").read_text())
+    rec = state["sessions"]["s1"]
+    assert rec["write_mode"] == "propose" and rec["proposed"] == 1, rec
+    assert rec["pending_approval"] is True and rec["paid"] is False and rec["facts"] == 0, rec
+    # Same mode and identical transcript: answer already made for propose, no duplicate.
+    again = sweep.run_sweep("s1", extractor=FakeExtractor("svc --port--> 8080"),
+                            env={**env, "hermes_home": str(home)})
+    assert again["status"] == "skipped" and again["reason"] == "already_swept", again
+    assert len(_proposals_file(env).read_text().splitlines()) == 1
+    # Switch the home to assert: the proposed record is not an answer for this mode.
+    (home / "config.yaml").write_text(
+        "memory:\n  provider: lemmalog-memory\n  lemmalog_factgen_write_mode: assert\n",
+        encoding="utf-8")
+    third = sweep.run_sweep("s1", extractor=FakeExtractor("svc --port--> 8080"),
+                            env={**env, "hermes_home": str(home)})
+    assert third["status"] == "ok" and third["facts_written"] == 1, third
+    assert current(env["store"]) == {("svc", "port", "8080")}
+    rec = json.loads((env["dir"] / "state.json").read_text())["sessions"]["s1"]
+    assert rec["write_mode"] == "assert" and rec["pending_approval"] is False, rec
+    assert rec["paid"] is True and rec["facts"] == 1, rec
+
+
+def test_br_gx5169_already_swept_knows_the_records_write_mode(sweep):
+    stamp = "hash-abc"
+    rec = {"hash": stamp, "status": "ok", "write_mode": "propose", "proposed": 1,
+           "pending_approval": True, "paid": False}
+    state = {"sessions": {"s1": rec}}
+    assert sweep._already_swept(state, "s1", stamp, write_mode="propose") is True
+    assert sweep._already_swept(state, "s1", stamp, write_mode="assert") is False
+    legacy = {"sessions": {"s1": {"hash": stamp, "status": "ok"}}}
+    assert sweep._already_swept(legacy, "s1", stamp, write_mode="assert") is True
+
+
+# --------------------------------------------------- br-gx5.180: audit gates
+def test_br_gx5180_attribution_and_staleness_gates_drop_the_audit_wrong_rows(sweep):
+    """The 8 wrong rows from the 2026-12-21 100-fact audit (seed 20261221)."""
+    wrong = [
+        ("tmp-guard", "override", "tmp-guard ok why", "placeholder_object"),
+        ("lemmalog-memory", "history_hint_commit", "8020c72",
+         "attribution_commit_elsewhere"),
+        ("swarm-runner", "step_9", "commit and push", "attribution_step_out_of_range"),
+        ("curator", "stale_after", "14d unused", "stale_slot_shape"),
+        ("skills", "over_50kb", "18", "stale_observation"),
+        ("ms", "tracked", "315", "stale_observation"),
+        ("hermes prompt-size", "skills_index", "18058 B", "stale_observation"),
+        ("Exceen/tempar", "forks", "raing3/TempAR", "stale_external_state"),
+    ]
+    if not (Path.home() / "Projects" / "lemmalog" / ".git").exists():
+        pytest.skip("needs the local lemmalog repo for commit attribution")
+    if not (Path.home() / ".hermes" / "skills" / "autonomous-ai-agents"
+            / "swarm-runner" / "SKILL.md").exists():
+        pytest.skip("needs the swarm-runner skill doc")
+    declared = {"status", "version", "current_value", "value_of", "port", "path", "sha",
+                "budget", "timeout", "note"}
+    for subj, rel, obj, reason in wrong:
+        parsed = [{"line": f"{subj} --{rel}--> {obj}", "subject": subj,
+                   "relation": rel, "object": obj, "confidence": 0.4}]
+        kept, drops = sweep._filter_facts(parsed, declared, set(), set())
+        assert kept == [], (subj, rel, obj, kept)
+        assert [d["reason"] for d in drops] == [reason], (subj, rel, obj, drops)
+    # Durable lookalikes must survive the same gates.
+    good = [("curator", "stale_after", "90 days"), ("swarm-runner", "step_8", "Report"),
+            ("lemmalog", "history_hint_commit", "8020c72"), ("svc", "port", "8080"),
+            ("skills", "note", "why this matters")]
+    for subj, rel, obj in good:
+        parsed = [{"line": f"{subj} --{rel}--> {obj}", "subject": subj,
+                   "relation": rel, "object": obj, "confidence": 0.4}]
+        kept, drops = sweep._filter_facts(parsed, declared, set(), set())
+        assert len(kept) == 1, (subj, rel, obj, drops)
+
+
+def test_br_gx5180_stale_observation_is_dropped_in_a_sweep(sweep, env, tmp_path):
+    make_db(env["db"], [base_session()])
+    home = home_with_toggles(tmp_path, "  lemmalog_factgen_write_mode: assert\n")
+    res = sweep.run_sweep("s1", extractor=FakeExtractor(
+        "skills --over_50kb--> 18\nsvc --port--> 8080"),
+        env={**env, "hermes_home": str(home)})
+    assert res["facts_written"] == 1, res
+    reasons = [d.get("reason") for d in res["drops"]]
+    assert "stale_observation" in reasons, res["drops"]
+    assert current(env["store"]) == {("svc", "port", "8080")}

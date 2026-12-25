@@ -1,0 +1,671 @@
+{
+ "audit": "lemmalog current-store fact audit (re-run)",
+ "full_store_gate_hits": {
+  "attribution_commit_elsewhere": 25,
+  "bare_quantity": 14,
+  "bead_status_is_queryable": 7,
+  "meta_key_bare": 17,
+  "parse_loss": 9,
+  "placeholder_object": 3,
+  "secret_shaped": 1,
+  "stale_external_state": 25,
+  "stale_observation": 499,
+  "stale_slot_shape": 12,
+  "transient_relation": 36,
+  "ui_fragment": 16
+ },
+ "generated_at": "2026-12-25T06:12:25-0300",
+ "known_wrong_20261221": [
+  {
+   "current": false,
+   "fact": "tmp-guard --override--> tmp-guard ok why",
+   "gate": "placeholder_object"
+  },
+  {
+   "current": false,
+   "fact": "lemmalog-memory --history_hint_commit--> 8020c72",
+   "gate": "attribution_commit_elsewhere"
+  },
+  {
+   "current": false,
+   "fact": "swarm-runner --step_9--> commit and push",
+   "gate": "attribution_step_out_of_range"
+  },
+  {
+   "current": false,
+   "fact": "curator --stale_after--> 14d unused",
+   "gate": "stale_slot_shape"
+  },
+  {
+   "current": false,
+   "fact": "skills --over_50kb--> 18",
+   "gate": "stale_observation"
+  },
+  {
+   "current": false,
+   "fact": "ms --tracked--> 315",
+   "gate": "stale_observation"
+  },
+  {
+   "current": false,
+   "fact": "hermes prompt-size --skills_index--> 18058 B",
+   "gate": "stale_observation"
+  },
+  {
+   "current": false,
+   "fact": "Exceen/tempar --forks--> raing3/TempAR",
+   "gate": "stale_external_state"
+  }
+ ],
+ "known_wrong_still_current": 0,
+ "requested": 100,
+ "sample": [
+  {
+   "gate": "kept",
+   "object": "sent another voice recording a little bit louder",
+   "relation": "note",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "UP/DOWN",
+   "relation": "reorder_keys",
+   "subject": "quickstate"
+  },
+  {
+   "gate": "kept",
+   "object": "lemmalog fork upstream sync cronjob ran green at",
+   "relation": "note_cut",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "tohu-sand/prxshot-micropng",
+   "relation": "chosen_fork",
+   "subject": "prxshot"
+  },
+  {
+   "gate": "kept",
+   "object": "br-g3oii.16",
+   "relation": "child",
+   "subject": "br-g3oii"
+  },
+  {
+   "gate": "kept",
+   "object": "enabled",
+   "relation": "pc2_status",
+   "subject": "mcp_servers.agent_mail"
+  },
+  {
+   "gate": "kept",
+   "object": "lemmalog adoption requires owning Rust binary as per-session",
+   "relation": "note_cut",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "standing-standards and flywheel-skill-recall",
+   "relation": "auto_load",
+   "subject": "hermes-config"
+  },
+  {
+   "gate": "kept",
+   "object": "Fedora CoreOS 45",
+   "relation": "runs_as",
+   "subject": "vps1"
+  },
+  {
+   "gate": "kept",
+   "object": "documenta\u00e7\u00e3o oficial jur\u00eddica e governamental",
+   "relation": "required_source",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "pull weixin plugin update with testing",
+   "relation": "title",
+   "subject": "chk-e7e0.13"
+  },
+  {
+   "gate": "kept",
+   "object": "pc2-wsl and pc2-win offline",
+   "relation": "note",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "_apply_context_engine_selection",
+   "relation": "hermes_selection_hook_name_value_value_value_value",
+   "subject": "optchat"
+  },
+  {
+   "gate": "kept",
+   "object": "~/.local/state/drift/pc2-comfyui.offline",
+   "relation": "wrote",
+   "subject": "drift-detect.sh"
+  },
+  {
+   "gate": "kept",
+   "object": "0",
+   "relation": "exit_code",
+   "subject": "cass-hub-health py disk"
+  },
+  {
+   "gate": "kept",
+   "object": "user decision on stale FasterARK installer",
+   "relation": "pending",
+   "subject": "PSP"
+  },
+  {
+   "gate": "kept",
+   "object": "against main no wait for release blockers",
+   "relation": "hub_reference_pr_scope",
+   "subject": "cass"
+  },
+  {
+   "gate": "kept",
+   "object": "br-g3oii.21",
+   "relation": "issue_tracker",
+   "subject": "ntm"
+  },
+  {
+   "gate": "kept",
+   "object": "Connected",
+   "relation": "test_result",
+   "subject": "mcp_servers.ms"
+  },
+  {
+   "gate": "kept",
+   "object": "vps1",
+   "relation": "runs_on",
+   "subject": "token-manager"
+  },
+  {
+   "gate": "kept",
+   "object": "2.0.0",
+   "relation": "version",
+   "subject": "tm"
+  },
+  {
+   "gate": "kept",
+   "object": "agentuser not user",
+   "relation": "name",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "mesh",
+   "relation": "prefers_side_panel",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "50 5 * * 1",
+   "relation": "prewake_cron",
+   "subject": "weekly skill maintenance"
+  },
+  {
+   "gate": "kept",
+   "object": "/dev/tty",
+   "relation": "socket",
+   "subject": "ntm"
+  },
+  {
+   "gate": "kept",
+   "object": ".beads/issues.jsonl",
+   "relation": "declared_in",
+   "subject": "br-mncnd"
+  },
+  {
+   "gate": "kept",
+   "object": "15235",
+   "relation": "level3_tokens",
+   "subject": "ms"
+  },
+  {
+   "gate": "kept",
+   "object": "python rollback and rust restore",
+   "relation": "checks",
+   "subject": "deploy/rollback-drill.sh"
+  },
+  {
+   "gate": "kept",
+   "object": ".beads",
+   "relation": "has_board",
+   "subject": "pc2-cli"
+  },
+  {
+   "gate": "kept",
+   "object": "pc2",
+   "relation": "installed_on",
+   "subject": "ntm"
+  },
+  {
+   "gate": "kept",
+   "object": "9CFD3F976B0C",
+   "relation": "sha",
+   "subject": "deskflow-daemon.exe"
+  },
+  {
+   "gate": "kept",
+   "object": "disabled",
+   "relation": "live_wiring",
+   "subject": "lemmalog"
+  },
+  {
+   "gate": "kept",
+   "object": "firmware and motherboard that produced it",
+   "relation": "bound_to",
+   "subject": "savestate"
+  },
+  {
+   "gate": "kept",
+   "object": "30-day and 60-day SMA of blockchain com cost",
+   "relation": "note_cut",
+   "subject": "cptra_ribbon"
+  },
+  {
+   "gate": "kept",
+   "object": "destructive commands only in a controlled or trash",
+   "relation": "note_cut",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "feng shui section reduced from 309 to 332",
+   "relation": "note_cut",
+   "subject": "SOUL.md"
+  },
+  {
+   "gate": "kept",
+   "object": "19 19 pass",
+   "relation": "test_result",
+   "subject": "scripts/tests/test_stash_audit.py"
+  },
+  {
+   "gate": "kept",
+   "object": "1.5.0",
+   "relation": "skill_version",
+   "subject": "lemmalog"
+  },
+  {
+   "gate": "kept",
+   "object": "v0.6",
+   "relation": "version",
+   "subject": "pspstates"
+  },
+  {
+   "gate": "kept",
+   "object": "evaluate-integrations",
+   "relation": "related_skill",
+   "subject": "skill-library-maintenance"
+  },
+  {
+   "gate": "kept",
+   "object": "closed",
+   "relation": "status",
+   "subject": "chk-4hwru"
+  },
+  {
+   "gate": "kept",
+   "object": "adopted",
+   "relation": "decision",
+   "subject": "ubs"
+  },
+  {
+   "gate": "kept",
+   "object": "states_menu_pict_mod prx in GAME mode only",
+   "relation": "runs_as",
+   "subject": "pspstates"
+  },
+  {
+   "gate": "kept",
+   "object": "Jonsbo D32 Pro Mesh",
+   "relation": "evaluating_case",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "pass.",
+   "relation": "selftests_result",
+   "subject": "check-skill-bodies.py"
+  },
+  {
+   "gate": "kept",
+   "object": "savestate engine",
+   "relation": "is",
+   "subject": "semiloker/pocketwatch"
+  },
+  {
+   "gate": "kept",
+   "object": "core.git:checkout-discard",
+   "relation": "blocks_rule",
+   "subject": "dcg"
+  },
+  {
+   "gate": "kept",
+   "object": "skill body caps",
+   "relation": "backstop_for",
+   "subject": "fengshui-sweep.sh"
+  },
+  {
+   "gate": "kept",
+   "object": "pc1 if pc2 unreachable",
+   "relation": "fallback",
+   "subject": "weekly-skill-maintenance"
+  },
+  {
+   "gate": "kept",
+   "object": "v0.12.0",
+   "relation": "version",
+   "subject": "upstream release"
+  },
+  {
+   "gate": "kept",
+   "object": "46e2988a",
+   "relation": "committed_as",
+   "subject": "hermes-config"
+  },
+  {
+   "gate": "stale_slot_shape",
+   "object": "180 s thread timeout",
+   "relation": "timeout",
+   "subject": "lemmalog-memory"
+  },
+  {
+   "gate": "kept",
+   "object": "agent/prompt_builder.py:1118",
+   "relation": "built_in",
+   "subject": "skill_index"
+  },
+  {
+   "gate": "kept",
+   "object": "last-turn share of tail median 34",
+   "relation": "note",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "1.0.3",
+   "relation": "has_version",
+   "subject": "session-librarian"
+  },
+  {
+   "gate": "kept",
+   "object": "unmounted",
+   "relation": "mount",
+   "subject": "PSP"
+  },
+  {
+   "gate": "kept",
+   "object": "618",
+   "relation": "pokes_issue",
+   "subject": "cass upstream release poke"
+  },
+  {
+   "gate": "kept",
+   "object": "lemmalog-memory",
+   "relation": "memory_provider",
+   "subject": "pc2"
+  },
+  {
+   "gate": "kept",
+   "object": "lemmalog fork rebuilt with mcp feature and cargo",
+   "relation": "note_cut",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "20",
+   "relation": "current_value",
+   "subject": "misc:anr_missed_pings"
+  },
+  {
+   "gate": "kept",
+   "object": "dcg allow-once and DCG_BYPASS=1 for the agent",
+   "relation": "forbids",
+   "subject": "dcg"
+  },
+  {
+   "gate": "kept",
+   "object": "count < 5",
+   "relation": "threshold_oneoff",
+   "subject": "ritual mining"
+  },
+  {
+   "gate": "kept",
+   "object": "loco-wfh",
+   "relation": "filed_bead",
+   "subject": "review"
+  },
+  {
+   "gate": "kept",
+   "object": "6 minutes",
+   "relation": "cadence",
+   "subject": "sync-config-repo.sh"
+  },
+  {
+   "gate": "kept",
+   "object": "true",
+   "relation": "not_installed",
+   "subject": "ee"
+  },
+  {
+   "gate": "kept",
+   "object": "20:43:45Z",
+   "relation": "release_reply",
+   "subject": "cass hub"
+  },
+  {
+   "gate": "kept",
+   "object": "auto_register false",
+   "relation": "guard",
+   "subject": "br-g3oii.21"
+  },
+  {
+   "gate": "kept",
+   "object": "225mm acceptable",
+   "relation": "bag_dimension_flexibility",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "reviewer/consumer",
+   "relation": "reason",
+   "subject": "br-g3oii.13"
+  },
+  {
+   "gate": "kept",
+   "object": "5.3.0",
+   "relation": "target",
+   "subject": "PSP"
+  },
+  {
+   "gate": "kept",
+   "object": "3cd6390eb",
+   "relation": "current_build_commit",
+   "subject": "v1.42.0-patched.1"
+  },
+  {
+   "gate": "kept",
+   "object": "3.2.2-1",
+   "relation": "version",
+   "subject": "ai-memory-bin package"
+  },
+  {
+   "gate": "kept",
+   "object": "category_lite with categories",
+   "relation": "replaced_plugin",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "set upstream remote for focr repo",
+   "relation": "requested",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "schedule must not be missed by any of",
+   "relation": "note_cut",
+   "subject": "agentuser"
+  },
+  {
+   "gate": "kept",
+   "object": "pc2 awake",
+   "relation": "wake_requirement",
+   "subject": "cass"
+  },
+  {
+   "gate": "kept",
+   "object": "13 passed",
+   "relation": "tests",
+   "subject": "search route"
+  },
+  {
+   "gate": "kept",
+   "object": "indicator type",
+   "relation": "field",
+   "subject": "indicator filter menu"
+  },
+  {
+   "gate": "kept",
+   "object": "-s <skill>",
+   "relation": "flag_format",
+   "subject": "provider-chain.sh"
+  },
+  {
+   "gate": "kept",
+   "object": "deepseek-v4.1-flash",
+   "relation": "configured_with",
+   "subject": "config.yaml"
+  },
+  {
+   "gate": "kept",
+   "object": "pc2 wake",
+   "relation": "avoids",
+   "subject": "fact-check"
+  },
+  {
+   "gate": "kept",
+   "object": "resource://agents/<slug>",
+   "relation": "working_path",
+   "subject": "agent-mail-agent.sh"
+  },
+  {
+   "gate": "kept",
+   "object": "/bin/ollama",
+   "relation": "entrypoint",
+   "subject": "ollama-embeddings"
+  },
+  {
+   "gate": "kept",
+   "object": "798 preserved recovery artifacts 1 aged older than",
+   "relation": "note_cut",
+   "subject": "br-doctor"
+  },
+  {
+   "gate": "kept",
+   "object": "0 6 * * 1",
+   "relation": "cron_main",
+   "subject": "weekly skill maintenance"
+  },
+  {
+   "gate": "kept",
+   "object": "/home/agentuser/Projects/quadros",
+   "relation": "project_key",
+   "subject": "pc1-watcher"
+  },
+  {
+   "gate": "kept",
+   "object": "feng shui section rewritten into seven beats 309",
+   "relation": "note_cut",
+   "subject": "SOUL.md"
+  },
+  {
+   "gate": "kept",
+   "object": "no-login public-domain classical downloads",
+   "relation": "offers",
+   "subject": "Musopen"
+  },
+  {
+   "gate": "kept",
+   "object": "0 6 * * 1",
+   "relation": "pc2_cron",
+   "subject": "weekly skill maintenance"
+  },
+  {
+   "gate": "kept",
+   "object": "cass row PASS",
+   "relation": "evidence",
+   "subject": "br-g3oii.19"
+  },
+  {
+   "gate": "kept",
+   "object": "enabled",
+   "relation": "pc1_pc2",
+   "subject": "mcp_servers.cass"
+  },
+  {
+   "gate": "kept",
+   "object": "73 provider tests passing",
+   "relation": "note",
+   "subject": "session-hints plugin"
+  },
+  {
+   "gate": "kept",
+   "object": "R + SELECT + slot key",
+   "relation": "keys",
+   "subject": "PSPStates-save-global"
+  },
+  {
+   "gate": "kept",
+   "object": "no emoji in community text",
+   "relation": "decision",
+   "subject": "reddit user constraint"
+  },
+  {
+   "gate": "kept",
+   "object": "http://www.dieboldnixdorf.com.br/warsaw/",
+   "relation": "download_url",
+   "subject": "Warsaw"
+  },
+  {
+   "gate": "kept",
+   "object": "271 files and 2097 tests passed",
+   "relation": "result",
+   "subject": "ui-tui test suite"
+  },
+  {
+   "gate": "kept",
+   "object": "outcome-aware curator",
+   "relation": "core_patch",
+   "subject": "flywheel_integration"
+  },
+  {
+   "gate": "kept",
+   "object": "input purchase ban limited to owner's inputs",
+   "relation": "clause_10",
+   "subject": "contrato parceria agricola"
+  },
+  {
+   "gate": "kept",
+   "object": "git_status_scope_to_path = true",
+   "relation": "configured_with",
+   "subject": "neo-tree"
+  },
+  {
+   "gate": "kept",
+   "object": "pc2",
+   "relation": "owner",
+   "subject": "weekly skill maintenance"
+  }
+ ],
+ "sample_gate_hits": {
+  "stale_slot_shape": 1
+ },
+ "sample_size": 100,
+ "seed": 20261221,
+ "store": "/home/agentuser/data/lemmalog/memory.snap",
+ "total_current_facts": 28013
+}
