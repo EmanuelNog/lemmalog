@@ -1413,15 +1413,156 @@ def gates_enabled() -> bool:
     return os.environ.get(GATES_ENV, "on").strip().lower() not in ("off", "0", "no")
 
 
-def gate_fact(fact: dict, messages: list[dict]) -> str:
-    """Reason string when this fact must not be written, "" when it may."""
+#: br-gx5.134.18 (store contract, per the store-interface review): the three judge axes did
+#: not exist at write time. Every fact that enters the store now carries them, computed
+#: MECHANICALLY from the fact and the transcript (never a model's self-report):
+#:   support   stated | absent     the gate's object normalizer finds the object in the transcript
+#:   binding   ok | generic        the fact's subject occurs in evidence that also carries the object
+#:   durability durable | transient  the relation/slot is not a passing observation
+#: The values travel in-band on every kept fact row (manifest `facts[]`, hook `kept_facts`,
+#: proposal rows) AND out-of-band in a JSONL ledger beside the store (axes_ledger_path), because
+#: the Rust store's 6-field edge row cannot carry them without a schema migration.
+AXES_LEDGER_ENV = "LEMMALOG_AXES_LEDGER"
+AXES_LEDGER_NAME = "verdicts.jsonl"
+SUPPORT_VALUES = ("stated", "absent")
+BINDING_VALUES = ("ok", "generic")
+DURABILITY_VALUES = ("durable", "transient")
+
+
+def _axes_binding_ok(subject: str, gate_obj: str, quote: str, messages: list[dict]) -> bool:
+    """Mechanical binding: is the subject named in evidence that carries the object?
+
+    A subject token must occur in the extractor's quote alongside the object, or in a
+    transcript message that also carries the object. This is the same prose-co-occurrence
+    limit as the judge's binding axis, so the axis is RECORDED at write time and only
+    becomes a hard reject once ownership verifiers land (sibling beads)."""
+    subj = (subject or "").strip().lower()
+    if not subj:
+        return False
+    if quote:
+        q = quote.lower()
+        if subj in q and (not gate_obj or object_in_transcript(gate_obj, [{"content": quote}])):
+            return True
+    if not gate_obj:
+        return False
+    for msg in messages or []:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, str):
+            continue
+        if subj in content.lower() and object_in_transcript(gate_obj, [{"content": content}]):
+            return True
+    return False
+
+
+def fact_axes(fact: dict, messages: list[dict]) -> dict:
+    """Mechanical support/binding/durability for one candidate (br-gx5.134.18)."""
+    gate_obj = fact.get("_gate_object") or fact.get("object") or ""
+    support = "stated" if object_in_transcript(gate_obj, messages) else "absent"
+    binding = "ok" if _axes_binding_ok(str(fact.get("subject") or ""), str(gate_obj or ""),
+                                        str(fact.get("quote") or ""), messages) else "generic"
+    relation = str(fact.get("relation") or "").strip()
+    obj = str(fact.get("object") or "").strip()
+    subject = str(fact.get("subject") or "")
+    transient = (relation in TRANSIENT_RELATIONS
+                 or bool(staleness_reason({"subject": subject, "relation": relation,
+                                           "object": obj}))
+                 or is_volatile_counter(obj))
+    durability = "transient" if transient else "durable"
+    return {"support": support, "binding": binding, "durability": durability}
+
+
+def axes_histogram(facts: list[dict]) -> dict:
+    """Counts per axis value for kept/submitted facts (manifest `axes`)."""
+    out: dict[str, dict[str, int]] = {a: {} for a in ("support", "binding", "durability")}
+    for fact in facts or []:
+        for axis in out:
+            val = str(fact.get(axis) or "")
+            if val:
+                out[axis][val] = out[axis].get(val, 0) + 1
+    return out
+
+
+def axes_ledger_path(env: dict | None = None) -> Path:
+    """Out-of-band contract ledger: beside the store unless LEMMALOG_AXES_LEDGER overrides."""
+    override = os.environ.get(AXES_LEDGER_ENV) or (env or {}).get("axes_ledger")
+    if override:
+        return Path(override).expanduser()
+    store = Path((env or {}).get("store") or paths()["store"]).expanduser()
+    return store.parent / AXES_LEDGER_NAME
+
+
+def record_axes(env: dict | None, session_id: str, channel: str, rows: list[dict],
+                *, result: str = "admitted") -> int:
+    """Append one JSONL verdict row per admitted fact; returns the number of rows written.
+
+    Join key to the store's open edge: (subject, relation, object, ts == valid_from). The
+    session/channel fields say which write channel admitted it; `key` is a stable digest of
+    the same tuple for diffing. O_APPEND keeps concurrent sweep/hook writers line-safe."""
+    path = axes_ledger_path(env)
+    records: list[str] = []
+    for fact in rows or []:
+        subject = str(fact.get("subject") or "")
+        relation = str(fact.get("relation") or "")
+        obj = str(fact.get("object") or "")
+        ts = fact.get("ts")
+        try:
+            ts_i = int(ts) if ts is not None else None
+        except (TypeError, ValueError):
+            ts_i = None
+        key = hashlib.sha256(
+            f"{subject}\0{relation}\0{obj}\0{ts_i if ts_i is not None else ''}".encode("utf-8")
+        ).hexdigest()[:16]
+        rec = {
+            "v": 1, "at": int(time.time()), "key": key, "event": "verdict",
+            "session": session_id, "channel": channel, "result": result,
+            "ts": ts_i, "subject": subject, "relation": relation, "object": obj,
+            "support": fact.get("support"), "binding": fact.get("binding"),
+            "durability": fact.get("durability"),
+        }
+        records.append(json.dumps(rec, sort_keys=True))
+    if not records:
+        return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, ("\n".join(records) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    return len(records)
+
+
+def read_axes_ledger(env: dict | None) -> list[dict]:
+    """All readable verdict rows; a malformed/absent ledger tells the caller nothing."""
+    path = axes_ledger_path(env)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out: list[dict] = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("event") == "verdict":
+            out.append(row)
+    return out
+
+
+def gate_fact(fact: dict, messages: list[dict], axes: dict | None = None) -> str:
+    """Reason string when this fact must not be written, "" when it may.
+
+    br-gx5.134.18: the write contract lives here, the single insertion point both the
+    end-session sweep and the mid-session hook call. It is fail-closed: an absent object
+    (support != stated) or a passing observation (durability != durable) is refused."""
     if not gates_enabled():
         return ""
     # br-gx5.134.31: the gate must see the PRE-REWRITE text when the filter sanitised or
     # re-homed the object; requiring the stripped/cut note to appear verbatim refused
     # the very text the re-homer just produced. Keep the original for presence only.
-    gate_obj = fact.get("_gate_object") or fact.get("object") or ""
-    if not object_in_transcript(gate_obj, messages):
+    if axes is None:
+        axes = fact_axes(fact, messages)
+    if axes.get("support") != "stated":
         return "gate:object_not_in_transcript"
     relation = fact.get("relation") or ""
     lost = parse_loss_reason(relation, fact.get("object") or "")
@@ -1429,6 +1570,10 @@ def gate_fact(fact: dict, messages: list[dict]) -> str:
         return f"gate:{lost}"
     if relation_shape_problem(relation, fact.get("object") or ""):
         return f"gate:shape:{relation}"
+    if axes.get("durability") != "durable":
+        return f"gate:durability:{axes.get('durability') or 'unknown'}"
+    if axes.get("support") not in SUPPORT_VALUES or axes.get("durability") not in DURABILITY_VALUES:
+        return "gate:axes:unknown"
     return ""
 
 
@@ -1442,23 +1587,26 @@ def _strip_gate_meta(fact: dict) -> dict:
 
 
 def apply_gates(facts: list[dict], messages: list[dict]) -> tuple[list[dict], dict, list[dict]]:
-    """Filter facts through both gates.
+    """Filter facts through both gates AND attach the mechanical write-time axes.
 
     Returns (kept, {reason: count}, rejected rows). The rows carry their reason so the manifest
-    can show which line was refused and why. Off switch: `LEMMALOG_GATES=off`.
-    """
-    if not gates_enabled():
-        return [_strip_gate_meta(f) for f in facts], {}, []
+    can show which line was refused and why. Off switch: `LEMMALOG_GATES=off` restores the
+    ungated filter path, but the axes are still computed and recorded (fail-closed verdict
+    schema; the gate itself is the switchable part)."""
     kept: list[dict] = []
     rejects: dict[str, int] = {}
     rows: list[dict] = []
+    gating = gates_enabled()
     for fact in facts:
-        reason = gate_fact(fact, messages)
-        if reason:
-            rejects[reason] = rejects.get(reason, 0) + 1
-            rows.append(dict(_strip_gate_meta(fact), reason=reason))
-        else:
-            kept.append(_strip_gate_meta(fact))
+        axes = fact_axes(fact, messages)
+        enriched = dict(fact, **axes)
+        if gating:
+            reason = gate_fact(enriched, messages, axes=axes)
+            if reason:
+                rejects[reason] = rejects.get(reason, 0) + 1
+                rows.append(dict(_strip_gate_meta(enriched), reason=reason))
+                continue
+        kept.append(_strip_gate_meta(enriched))
     return kept, rejects, rows
 
 
@@ -1494,6 +1642,134 @@ def open_edges(store: Path, env: dict) -> dict[tuple[str, str], list[tuple[str, 
             continue
         out.setdefault((subj, rel), []).append((obj, int(vf)))
     return out
+
+
+# ---------------------------------------------------------- br-gx5.134.18 retraction pass
+# The review measured 4049 open edges with 1878 non-serving (written before the contract
+# existed, so they carry no axes). A retraction pass must be able to join a store edge to a
+# verdict: the ledger rows key on (subject, relation, object, ts == valid_from), and an edge
+# with no ledger row falls back to the mechanical non-serving predicate below. Nothing here
+# mutates the store unless the caller passes dry_run=False.
+def contract_retraction_reason(subject: str, relation: str, obj: str) -> str:
+    """Mechanical non-serving predicate for an open edge ("" when it may serve)."""
+    rel = str(relation or "").strip()
+    if rel in TRANSIENT_RELATIONS:
+        return "transient_relation"
+    stale = staleness_reason({"subject": str(subject or ""), "relation": rel,
+                              "object": str(obj or "")})
+    if stale:
+        return stale
+    if is_volatile_counter(str(obj or "")):
+        return "volatile_counter"
+    return ""
+
+
+def retraction_plan(env: dict | None = None) -> dict:
+    """Read-only plan of open edges the store contract says are non-serving.
+
+    Returns {store, open_edges, candidates:[...], candidate_count, by_reason}. An edge is a
+    candidate when the mechanical predicate fires OR its most recent ledger verdict (same
+    subject/relation/object and ts == valid_from) recorded support=absent or durability=transient.
+    A binding=generic verdict is reported as `axes:binding:generic` only as a soft note field
+    (`binding`) and is NOT a retraction reason on its own."""
+    env = {**paths(), **(env or {})}
+    store = Path(env["store"])
+    open_map = open_edges(store, env)
+    ledger = {}
+    for row in read_axes_ledger(env):
+        ts = row.get("ts")
+        try:
+            ts_i = int(ts) if ts is not None else None
+        except (TypeError, ValueError):
+            ts_i = None
+        ledger[(row.get("subject"), row.get("relation"), row.get("object"), ts_i)] = row
+    total_open = sum(len(vals) for vals in open_map.values())
+    candidates: list[dict] = []
+    by_reason: dict[str, int] = {}
+    for (subject, relation), values in sorted(open_map.items()):
+        for obj, valid_from in sorted(values, key=lambda pair: pair[1]):
+            reason = contract_retraction_reason(subject, relation, obj)
+            verdict = ledger.get((subject, relation, obj, int(valid_from))) or \
+                ledger.get((subject, relation, obj, None))
+            if not reason and verdict:
+                if verdict.get("support") not in (None, "stated"):
+                    reason = f"axes:support:{verdict.get('support')}"
+                elif verdict.get("durability") not in (None, "durable"):
+                    reason = f"axes:durability:{verdict.get('durability')}"
+            if not reason:
+                continue
+            by_reason[reason] = by_reason.get(reason, 0) + 1
+            row = {"subject": subject, "relation": relation, "object": obj,
+                   "valid_from": int(valid_from), "reason": reason}
+            if verdict:
+                for axis in ("support", "binding", "durability"):
+                    if verdict.get(axis) is not None:
+                        row[axis] = verdict.get(axis)
+            candidates.append(row)
+    return {
+        "store": str(store), "open_edges": total_open,
+        "candidate_count": len(candidates),
+        "by_reason": dict(sorted(by_reason.items())),
+        "candidates": candidates,
+        "axes_ledger": str(axes_ledger_path(env)),
+        "axes_ledger_rows": len(ledger),
+    }
+
+
+def apply_retraction(env: dict | None = None, *, plan: dict | None = None,
+                     dry_run: bool = True) -> dict:
+    """Retract `plan` candidates through `lemmalog-cli retract`, after a pre-retract copy.
+
+    Default dry_run=True returns the plan only. Applying copies the store to
+    `<store>.pre-retract-<epoch>` first (retract cannot reopen a closed predecessor)."""
+    env = {**paths(), **(env or {})}
+    plan = retraction_plan(env) if plan is None else plan
+    candidates = list(plan.get("candidates") or [])
+    result = {"dry_run": bool(dry_run), "store": str(env["store"]),
+              "candidate_count": len(candidates), "retracted": 0, "missing": 0,
+              "snapshot": "", "reasons": plan.get("by_reason") or {}}
+    if dry_run or not candidates:
+        return result
+    store = Path(env["store"])
+    if store.exists():
+        snapshot = store.with_name(f"{store.name}.pre-retract-{int(time.time())}")
+        _copy_0600(store, snapshot)
+        result["snapshot"] = str(snapshot)
+    payload = "\n".join(f"{c['subject']} --{c['relation']}--> {c['object']}"
+                        for c in candidates)
+    proc = _cli(env, ["retract", "--facts", payload])
+    if proc.returncode != 0:
+        result["error"] = (proc.stderr or "").strip()[:200]
+        return result
+    m = re.search(r"retracted\s+(\d+)\s+fact", proc.stdout or "")
+    result["retracted"] = int(m.group(1)) if m else 0
+    result["missing"] = (proc.stdout or "").count("not found:")
+    return result
+
+
+def tree_drift(repo_scripts: Path, deployed_scripts: Path,
+               names: tuple[str, ...] = ("lemmalog-factgen-engine.py",)) -> dict:
+    """Compare two script trees by sha256; returns per-file rows and `match` bool.
+
+    The store-interface review found two sweep trees one generation apart. Any deploy or
+    contract claim must first show this check green for the files it relies on."""
+    rows = []
+    match = True
+    for name in names:
+        a = Path(repo_scripts) / name
+        b = Path(deployed_scripts) / name
+        row = {"name": name, "repo": str(a), "deployed": str(b)}
+        for key, path in (("repo_sha", a), ("deployed_sha", b)):
+            try:
+                row[key] = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+                row[key + "_size"] = path.stat().st_size
+            except OSError:
+                row[key] = ""
+                row[key + "_size"] = 0
+        row["match"] = bool(row["repo_sha"] and row["repo_sha"] == row["deployed_sha"])
+        match = match and row["match"]
+        rows.append(row)
+    return {"match": match, "files": rows}
 
 
 # ------------------------------------------------------------------------ parse and filter
@@ -3151,12 +3427,18 @@ def propose_groups(env: dict, groups: dict[int, list[dict]],
         with path.open("a", encoding="utf-8") as fh:
             for ts in ordered:
                 for fact in groups[ts]:
-                    fh.write(json.dumps({
+                    row = {
                         "ts": ts, "subject": fact["subject"], "relation": fact["relation"],
                         "object": fact["object"],
                         "confidence": fact.get("confidence", CONFIDENCE),
                         "origin": "capture", "written_at": int(time.time()),
-                    }, sort_keys=True) + "\n")
+                    }
+                    # br-gx5.134.18: a proposal is a staged fact; the write-time axes
+                    # travel with it so apply can enforce the same contract.
+                    for axis in ("support", "binding", "durability"):
+                        if fact.get(axis) is not None:
+                            row[axis] = fact.get(axis)
+                    fh.write(json.dumps(row, sort_keys=True) + "\n")
                     rows += 1
     finally:
         try:
@@ -3191,9 +3473,13 @@ def _proposal_fact(row: dict) -> tuple[dict | None, str]:
     except (TypeError, ValueError):
         return None, "invalid_ts"
     conf = _fact_confidence(row.get("confidence"))
-    return {"line": f"{subj} --{rel}[{conf:.2f}]--> {obj}", "subject": subj,
+    fact = {"line": f"{subj} --{rel}[{conf:.2f}]--> {obj}", "subject": subj,
             "relation": rel, "object": obj, "confidence": conf, "ts": ts,
-            "origin": str(row.get("origin") or "capture")}, ""
+            "origin": str(row.get("origin") or "capture")}
+    for axis in ("support", "binding", "durability"):
+        if row.get(axis) is not None:
+            fact[axis] = str(row.get(axis))
+    return fact, ""
 
 
 def _rewrite_lines(path: Path, lines: list[str]) -> None:
@@ -3266,6 +3552,17 @@ def apply_proposals(env: dict | None = None, *, dry_run: bool = False,
             fact, why = _proposal_fact(row)
             if why:
                 entry.update(result="rejected", reason=why)
+                continue
+            # br-gx5.134.18: a staged fact that carries a contract axis must carry an
+            # admissible one. Legacy rows without axes stay readable until drained; rows
+            # written by the new capture always include them (schema in propose_groups).
+            bad_axis = next(
+                ((axis, fact.get(axis)) for axis, allowed in (("support", ("stated",)),
+                                                              ("durability", ("durable",)))
+                 if fact.get(axis) is not None and fact.get(axis) not in allowed), None)
+            if bad_axis is not None:
+                entry.update(result="rejected",
+                             reason=f"contract:{bad_axis[0]}:{bad_axis[1]}")
                 continue
             future = future_ts_problem(fact["ts"], None, now=now)
             if future:
@@ -3433,6 +3730,8 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
         # gap (parsed candidate lines with no `:: quote @ msg_index`); every such fact is
         # kept and carries no_quote=True.
         "no_quote": 0, "quoted_facts": 0,
+        # br-gx5.134.18: write-time axis histogram and out-of-band verdict ledger.
+        "axes": {}, "axes_ledger": "", "axes_ledger_rows": 0,
     }
 
     def elapsed():
@@ -3832,6 +4131,13 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
                                     counted_drop=True))
     if below_confidence:
         result["below_min_confidence"] = len(below_confidence)
+    # br-gx5.134.18: the contract verdict for every fact that passed the gate and the
+    # confidence floor. Written BEFORE the store so a failed verdict write cannot leave
+    # an unverdictable fact in it (fail closed); the manifest and the hook log also carry
+    # the counts and the ledger path.
+    admitted = [f for ts in sorted(groups) for f in groups[ts]]
+    result["axes"] = axes_histogram(admitted)
+    result["axes_ledger"] = str(axes_ledger_path(env))
     if dry_run:
         result["facts"] = [dict(f, result="dry_run") for f in attributed] + refused
         result["bytes_hash"] = stamp
@@ -3839,6 +4145,13 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
         # so the preview is informative and `facts_written` stays truthful (nothing written).
         result["facts_would_write"] = sum(len(items) for items in groups.values())
         return finish("dry_run", "", record=False)
+    if admitted:
+        try:
+            result["axes_ledger_rows"] = record_axes(env, session_id, "end_session", admitted)
+        except OSError as exc:
+            result.setdefault("warnings", []).append(
+                f"axes_ledger_write_failed:{type(exc).__name__}")
+            return finish("error", "axes_ledger_failed")
 
     if policy["write_mode"] == "propose" or policy["writes_require_approval"]:
         count = propose_groups(env, groups)
@@ -4022,11 +4335,12 @@ No other text, no numbering, no markdown."""
 
 
 def parse_review_verdicts(text: str) -> dict[str, tuple[bool, str]]:
-    """line -> (keep, reason). Unparseable replies keep everything (fail open).
+    """line -> (keep, reason). Parses KEEP/DROP/CODE_ONLY; missing lines are NOT keeps.
 
     `CODE_ONLY <line> :: reason` (R1, br-gx5.134.11) is a third outcome routed apart from
-    a plain DROP: it returns ``(False, "code_only[:: reason]")`` so existing keep/drop
-    callers stay fail-open and the mid-session writer can count it in its own bucket.
+    a plain DROP: it returns ``(False, "code_only[:: reason]")`` so callers can count it.
+    br-gx5.134.18: callers MUST apply this map fail-closed through `apply_review_veto`;
+    previously `verdicts.get(line, (True, ""))` silently kept every unverdicted line.
     """
     out: dict[str, tuple[bool, str]] = {}
     for raw in (text or "").splitlines():
@@ -4049,6 +4363,48 @@ def parse_review_verdicts(text: str) -> dict[str, tuple[bool, str]]:
         else:
             out[fact_line] = (verdict == "KEEP", reason[:120])
     return out
+
+
+def apply_review_veto(text: str, verdicts: dict[str, tuple[bool, str]],
+                      aliases: dict[str, str] | None = None) -> tuple[str, dict]:
+    """Fail-closed reviewer veto (br-gx5.134.18): only an explicit KEEP keeps a line.
+
+    `verdicts.get(line, (True, ""))` was the old fail-open default: a missing verdict from
+    an unparsed/partial review silently kept the candidate. Here a missing verdict is a
+    DROP (`reason: "no_verdict"`), CODE_ONLY routes out separately, and only `keep=True`
+    survives. `aliases` maps a raw extractor line to the body line the reviewer was shown.
+
+    Returns (kept_text, info) with info {kept, dropped, code_only, no_verdict, drops}.
+    """
+    kept: list[str] = []
+    drops: list[dict] = []
+    code_only = 0
+    no_verdict = 0
+    for raw in (text or "").splitlines():
+        key = raw.strip().strip("`")
+        if not key:
+            continue
+        verdict = verdicts.get(key)
+        if verdict is None and aliases:
+            alias = aliases.get(key)
+            if alias is not None:
+                verdict = verdicts.get(str(alias).strip().strip("`"))
+        if verdict is None:
+            no_verdict += 1
+            drops.append({"line": key[:300], "reason": "no_verdict"})
+            continue
+        if not verdict[0]:
+            reason = str(verdict[1] or "")
+            if reason.startswith("code_only"):
+                code_only += 1
+                continue
+            drops.append({"line": key[:300], "reason": reason[:120]})
+            continue
+        kept.append(raw)
+    return "\n".join(kept), {
+        "kept": len(kept), "dropped": len(drops), "code_only": code_only,
+        "no_verdict": no_verdict, "drops": drops,
+    }
 
 
 def parse_observe_report(stdout: str) -> tuple[dict, list[tuple[str, str]]]:
@@ -4342,6 +4698,11 @@ def _write_manifest(env: dict, session_id: str, result: dict, session: dict,
         "facts": result.get("facts", []),
         # br-gx5.5 follow-up: why the write gates refused a line, by reason ("gate:...").
         "gate_rejects": result.get("gate_rejects", {}),
+        # br-gx5.134.18: the write-time axis verdicts (counts; every facts[] row carries
+        # support/binding/durability in-band) and the out-of-band ledger beside the store.
+        "axes": result.get("axes", {}),
+        "axes_ledger": result.get("axes_ledger", ""),
+        "axes_ledger_rows": int(result.get("axes_ledger_rows") or 0),
         "drops": result.get("drops", []),
         # br-gx5.24: exactly what was asked of the extractor. `prompt_subject` is the token
         # the prompt names, `store_subject` the one the store accepts, `prompt_overlay` the

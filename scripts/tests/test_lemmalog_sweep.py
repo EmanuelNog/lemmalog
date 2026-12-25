@@ -3859,3 +3859,140 @@ def test_br_l48fc_skipped_empty_transcript_keeps_the_last_real_sweep(sweep, env,
     assert res2["status"] == "skipped" and res2["reason"] == "empty_transcript", res2
     st2 = json.loads((empty_dir / "state.json").read_text())
     assert st2["last_sweep"]["session"] == "s1" and st2["last_sweep"]["status"] == "ok", st2["last_sweep"]
+
+
+# --------------------------------------------------------------- br-gx5.134.18 store contract
+def test_br_gx513418_write_gate_attaches_mechanical_axes(sweep, gates_on):
+    """Every kept fact carries support/binding/durability computed from the transcript."""
+    msgs = _msgs("gateway listens on port 8099", "gateway version 1.2.3")
+    fact = {"line": "gateway --port--> 8099", "subject": "gateway",
+            "relation": "port", "object": "8099", "confidence": 0.4}
+    kept, rejects, rows = sweep.apply_gates([fact], msgs)
+    assert rejects == {} and rows == []
+    assert kept[0]["support"] == "stated"
+    assert kept[0]["binding"] == "ok"
+    assert kept[0]["durability"] == "durable"
+
+    # The subject is not named in the evidence that carries the object -> generic (recorded).
+    kept2, rejects2, _ = sweep.apply_gates([fact], _msgs("the port is 8099"))
+    assert rejects2 == {}
+    assert kept2[0]["support"] == "stated" and kept2[0]["binding"] == "generic"
+
+    # An absent object fails closed even when the gate's normalizer is exercised directly.
+    bad = dict(fact, object="9999", line="gateway --port--> 9999")
+    _, rejects3, rows3 = sweep.apply_gates([bad], msgs)
+    assert rejects3 == {"gate:object_not_in_transcript": 1}
+    assert rows3[0]["reason"] == "gate:object_not_in_transcript"
+
+    # A passing observation is refused by the durability axis even if it reaches gate_fact.
+    pid = {"line": "gateway --pid--> 12345", "subject": "gateway",
+           "relation": "pid", "object": "12345", "confidence": 0.4}
+    assert sweep.gate_fact(pid, _msgs("gateway pid 12345")) == "gate:durability:transient"
+
+
+def test_br_gx513418_manifest_and_ledger_carry_axes(sweep, env, tmp_path, gates_on):
+    make_db(env["db"], [base_session()])
+    home = home_with_toggles(tmp_path, "")
+    ex = FakeExtractor("proxy --port[0.9]--> 8080")
+    runenv = {**env, "hermes_home": str(home)}
+    res = sweep.run_sweep("s1", extractor=ex, env=runenv)
+    assert res["status"] == "ok" and res["facts_written"] == 1, res
+    assert res["axes"]["support"]["stated"] == 1
+    assert res["axes"]["durability"]["durable"] == 1
+    manifest = json.loads((env["dir"] / "manifests" / "s1.json").read_text())
+    row = manifest["facts"][0]
+    assert row["support"] == "stated" and row["binding"] == "ok"
+    assert row["durability"] == "durable"
+    assert manifest["axes"]["support"]["stated"] == 1
+    ledger = env["store"].parent / "verdicts.jsonl"
+    assert manifest["axes_ledger"] == str(ledger)
+    assert manifest["axes_ledger_rows"] == 1
+    rows = [json.loads(line) for line in ledger.read_text().splitlines() if line.strip()]
+    assert len(rows) == 1
+    verdict = rows[0]
+    assert verdict["session"] == "s1" and verdict["channel"] == "end_session"
+    assert verdict["subject"] == "proxy" and verdict["relation"] == "port"
+    assert verdict["object"] == "8080" and verdict["ts"] == 1500
+    assert verdict["support"] == "stated" and verdict["binding"] == "ok"
+    assert verdict["durability"] == "durable" and verdict["event"] == "verdict"
+
+
+def test_br_gx513418_review_veto_is_fail_closed(sweep):
+    verdicts = sweep.parse_review_verdicts(
+        "KEEP a --x--> 1\nDROP b --x--> 2 :: not stated\n"
+        "CODE_ONLY c --x--> 3 :: code default\n")
+    text = "a --x--> 1\nb --x--> 2\nc --x--> 3\nd --x--> 4"
+    kept, info = sweep.apply_review_veto(text, verdicts)
+    assert kept == "a --x--> 1", "only an explicit KEEP survives"
+    assert info["kept"] == 1 and info["dropped"] == 2
+    assert info["code_only"] == 1 and info["no_verdict"] == 1
+    assert [d["reason"] for d in info["drops"]] == ["not stated", "no_verdict"]
+
+    # The body-line alias path maps a raw line carrying `:: quote @ idx` to the reviewer key.
+    verdicts2 = {"svc --port--> 8080": (True, "")}
+    raw = "svc --port--> 8080 :: the port is 8080 @ 2"
+    kept2, info2 = sweep.apply_review_veto(raw, verdicts2,
+                                           aliases={raw: "svc --port--> 8080"})
+    assert kept2 == raw and info2["kept"] == 1 and info2["no_verdict"] == 0
+
+
+def test_br_gx513418_proposal_rows_carry_the_axes(sweep, env):
+    groups = {1700000000: [{"subject": "svc", "relation": "note", "object": "steady",
+                            "confidence": 0.4, "support": "stated", "binding": "ok",
+                            "durability": "durable"}]}
+    assert sweep.propose_groups(env, groups) == 1
+    path = env["store"].parent / "curation" / "proposals.jsonl"
+    row = json.loads(path.read_text().splitlines()[0])
+    assert row["support"] == "stated" and row["binding"] == "ok"
+    assert row["durability"] == "durable"
+
+
+def test_br_gx513418_retraction_plan_and_apply(sweep, env):
+    store = env["store"]
+    p = run_cli(store, "observe", "--ts", "1700000000", "--facts",
+                payload="svc --pid--> 12345\nsvc --version--> 1.2.3\n")
+    assert p.returncode == 0, p.stderr
+    plan = sweep.retraction_plan(env)
+    assert plan["open_edges"] == 2
+    assert plan["candidate_count"] == 1, plan
+    cand = plan["candidates"][0]
+    assert (cand["subject"], cand["relation"], cand["object"]) == ("svc", "pid", "12345")
+    assert cand["reason"] == "transient_relation"
+
+    dry = sweep.apply_retraction(env, plan=plan, dry_run=True)
+    assert dry["retracted"] == 0 and dry["dry_run"] is True
+    assert ("svc", "pid", "12345") in current(store)
+
+    applied = sweep.apply_retraction(env, plan=plan, dry_run=False)
+    assert applied["retracted"] == 1, applied
+    assert applied["snapshot"] and Path(applied["snapshot"]).exists()
+    assert ("svc", "pid", "12345") not in current(store)
+    assert ("svc", "version", "1.2.3") in current(store)
+
+
+def test_br_gx513418_retraction_joins_the_ledger_verdict(sweep, env):
+    store = env["store"]
+    p = run_cli(store, "observe", "--ts", "1700000100", "--facts",
+                payload="svc --note--> stale claim\n")
+    assert p.returncode == 0, p.stderr
+    sweep.record_axes(env, "s1", "mid_session", [{
+        "subject": "svc", "relation": "note", "object": "stale claim", "ts": 1700000100,
+        "support": "absent", "binding": "generic", "durability": "durable"}])
+    plan = sweep.retraction_plan(env)
+    assert plan["axes_ledger_rows"] == 1
+    assert plan["candidate_count"] == 1
+    assert plan["candidates"][0]["reason"] == "axes:support:absent"
+
+
+def test_br_gx513418_two_tree_check_reports_drift(sweep, tmp_path):
+    a, b = tmp_path / "repo", tmp_path / "deployed"
+    a.mkdir(); b.mkdir()
+    (a / "lemmalog-factgen-engine.py").write_text("one\n")
+    (b / "lemmalog-factgen-engine.py").write_text("one\n")
+    ok = sweep.tree_drift(a, b)
+    assert ok["match"] is True and ok["files"][0]["match"] is True
+    (b / "lemmalog-factgen-engine.py").write_text("two\n")
+    drifted = sweep.tree_drift(a, b)
+    assert drifted["match"] is False and drifted["files"][0]["match"] is False
+    missing = sweep.tree_drift(a, tmp_path / "absent")
+    assert missing["match"] is False and missing["files"][0]["deployed_sha"] == ""
