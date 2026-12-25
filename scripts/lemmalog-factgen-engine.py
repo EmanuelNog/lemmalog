@@ -3390,7 +3390,7 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     t0 = time.monotonic()
     result = {
         "session": session_id, "status": "error", "reason": "", "facts": [], "drops": [],
-        "facts_written": 0, "provider_calls": 0, "ts_groups": 0, "prefix_match": None,
+        "facts_written": 0, "facts_would_write": 0, "provider_calls": 0, "ts_groups": 0, "prefix_match": None,
         "prefix_fp": None, "prompt_tokens": 0, "completion_tokens": 0,
         "cache_read_tokens": 0, "cache_hit_ratio": 0.0, "usd": 0.0,
         "duration_s": 0.0, "started_at": started, "source": "", "route": "", "model": "",
@@ -3444,25 +3444,29 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     session: dict | None = None
     stamp: str | None = None
 
-    def finish(status="ok", reason=""):
+    def finish(status="ok", reason="", *, record=True):
         result["status"] = status
         result["reason"] = reason
         result["duration_s"] = round(elapsed(), 3)
         result["store_bytes"] = env["store"].stat().st_size if env["store"].exists() else 0
-        # br-gx5.23: a run that BILLED must be auditable, whatever it decided. provider_calls
-        # is set only after the call returned, so a provider failure (nothing charged) still
-        # leaves no manifest — a failure is not cached as done, but a paid decision is.
-        if result.get("provider_calls") and stamp is not None:
-            try:
-                _write_manifest(env, session_id, result, session or {}, transcript, stamp)
-            except Exception:  # noqa: BLE001 — a hook must not fail the session close
-                result.setdefault("warnings", []).append("manifest_write_failed")
-        _write_state(env, result, session_id)
-        if status == "ok":
-            try:
-                _record_confirmations(env, result.get("facts") or [])
-            except Exception:  # noqa: BLE001 — bookkeeping must never fail a session close
-                result.setdefault("warnings", []).append("confirmations_write_failed")
+        # br-l48fc: a dry run is a PREVIEW, not an answer. It must not write a manifest or a
+        # state record: recording one marked the session paid/answered with facts_written=0,
+        # so `_already_swept()` refused every later real sweep and eligibility drained to 0.
+        if record:
+            # br-gx5.23: a run that BILLED must be auditable, whatever it decided. provider_calls
+            # is set only after the call returned, so a provider failure (nothing charged) still
+            # leaves no manifest — a failure is not cached as done, but a paid decision is.
+            if result.get("provider_calls") and stamp is not None:
+                try:
+                    _write_manifest(env, session_id, result, session or {}, transcript, stamp)
+                except Exception:  # noqa: BLE001 — a hook must not fail the session close
+                    result.setdefault("warnings", []).append("manifest_write_failed")
+            _write_state(env, result, session_id)
+            if status == "ok":
+                try:
+                    _record_confirmations(env, result.get("facts") or [])
+                except Exception:  # noqa: BLE001 — bookkeeping must never fail a session close
+                    result.setdefault("warnings", []).append("confirmations_write_failed")
         _log(env, result)
         return result
 
@@ -3830,7 +3834,11 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
         result["below_min_confidence"] = len(below_confidence)
     if dry_run:
         result["facts"] = [dict(f, result="dry_run") for f in attributed] + refused
-        return finish("dry_run", "")
+        result["bytes_hash"] = stamp
+        # What a real run would write (after min_confidence), reported apart from facts_written
+        # so the preview is informative and `facts_written` stays truthful (nothing written).
+        result["facts_would_write"] = sum(len(items) for items in groups.values())
+        return finish("dry_run", "", record=False)
 
     if policy["write_mode"] == "propose" or policy["writes_require_approval"]:
         count = propose_groups(env, groups)
@@ -4457,6 +4465,10 @@ def _read_state(env: dict) -> dict:
 
 def _write_state(env: dict, result: dict, session_id: str) -> None:
     """sweeps/state.json — read by the 20:00 full-system check (P4's liveness tests)."""
+    # br-l48fc: a dry run is a preview and never persists anything. Guarding here too heals
+    # any direct caller or legacy result that still hands a preview to the state writer.
+    if result.get("status") == "dry_run":
+        return
     env["dir"].mkdir(parents=True, exist_ok=True)
     state = _read_state(env)
     today = time.strftime("%Y-%m-%d")
@@ -4464,7 +4476,7 @@ def _write_state(env: dict, result: dict, session_id: str) -> None:
     skips = dict(state.get("skips_by_source") or {})
     if result.get("status") == "skipped" and result.get("source"):
         skips[result["source"]] = int(skips.get(result["source"], 0)) + 1
-    if result.get("status") in ("ok", "dry_run") and result.get("facts"):
+    if result.get("status") == "ok" and result.get("facts"):
         prev = sessions.get(session_id) or {}
         proposed = int(result.get("proposed") or 0)
         pending_approval = bool(proposed) and not int(result.get("facts_written") or 0)
@@ -4529,8 +4541,12 @@ def _write_state(env: dict, result: dict, session_id: str) -> None:
     # it from the stale on-disk copy counted the session that was just swept.
     state["sessions"] = sessions
     state["skips_by_source"] = skips
-    state.update({
-        "last_sweep": {
+    update: dict = {"facts_today": facts_today}
+    if result.get("status") != "skipped":
+        # br-l48fc: a refusal (`source_not_allowed`, `empty_transcript`, `already_swept`) is
+        # not "the last sweep" — it used to overwrite this marker until a skipped empty
+        # session was the only trace in state.json while no real sweep had run for days.
+        update["last_sweep"] = {
             "session": session_id,
             "at": result.get("started_at"),
             "status": result.get("status"),
@@ -4549,9 +4565,8 @@ def _write_state(env: dict, result: dict, session_id: str) -> None:
             # br-gx5.31: an oversized turn was cut to fit, or the alignment reached back
             "alignment": result.get("alignment"),
             "truncated_messages": result.get("truncated_messages", 0),
-        },
-        "facts_today": facts_today,
-    })
+        }
+    state.update(update)
     _write_counts(env, state)
 
 
@@ -4701,6 +4716,10 @@ def _already_swept(state: dict, session_id: str, stamp: str,
     """
     rec = (state.get("sessions") or {}).get(session_id) or {}
     if not rec:
+        return False
+    if rec.get("status") == "dry_run":
+        # br-l48fc: a preview is not an answer. Legacy poisoned records heal here instead of
+        # hiding the session behind `already_swept` with facts_written=0 forever.
         return False
     recorded = str(rec.get("hash") or "")
     if not recorded and manifest_hash:
@@ -4976,6 +4995,7 @@ def main(argv=None) -> int:
         print(f"lemmalog-end-session-factgen: {exc}", file=sys.stderr)
         return 1
     print(json.dumps({k: result[k] for k in ("session", "status", "reason", "facts_written",
+                                             "facts_would_write",
                                              "provider_calls", "ts_groups", "cache_read_tokens",
                                              "prompt_tokens", "usd", "prefix_match")}))
     return 0 if result["status"] in ("ok", "skipped", "dry_run") else 1

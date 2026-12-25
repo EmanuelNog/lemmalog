@@ -3796,3 +3796,66 @@ def test_br_gx5180_stale_observation_is_dropped_in_a_sweep(sweep, env, tmp_path)
     reasons = [d.get("reason") for d in res["drops"]]
     assert "stale_observation" in reasons, res["drops"]
     assert current(env["store"]) == {("svc", "port", "8080")}
+
+
+# ------------------------------------------------------------------ br-l48fc
+def test_br_l48fc_dry_run_is_a_preview_and_does_not_drain_eligibility(sweep, env, tmp_path):
+    """A dry run wrote a paid state record with facts_written=0 and a manifest; the next
+    real sweep then answered `already_swept`, so the one eligible session disappeared from
+    the queue without a single fact being written. Preview must persist nothing."""
+    env = {**env, "hermes_home": str(home_with_toggles(tmp_path, ""))}
+    make_db(env["db"], [base_session()])
+    ex = FakeExtractor("svc --port--> 8080")
+    res = sweep.run_sweep("s1", extractor=ex, env=env, dry_run=True)
+
+    assert res["status"] == "dry_run"
+    assert res["facts_written"] == 0, "a preview writes nothing"
+    assert res["facts_would_write"] == 1, "but it reports what a real run would write"
+    assert [f["result"] for f in res["facts"]] == ["dry_run"]
+    assert not (env["dir"] / "state.json").exists(), "preview must not write state.json"
+    assert not (env["dir"] / "manifests" / "s1.json").exists(), "preview is not an answer"
+    assert sweep.pending_counts(env)["eligible"] == 1, "preview must consume nothing"
+    assert current(env["store"]) == set()
+
+    ex2 = FakeExtractor("svc --port--> 8080")
+    res2 = sweep.run_sweep("s1", extractor=ex2, env=env)
+    assert res2["status"] == "ok" and res2["facts_written"] == 1, res2
+    assert len(ex2.calls) == 1, "the real sweep must still run and pay once"
+    assert ("svc", "port", "8080") in current(env["store"])
+
+
+def test_br_l48fc_legacy_dry_run_record_is_not_an_answer(sweep, env):
+    """State files poisoned before the fix carry status=dry_run + paid=True: heal instead of
+    treating the session as answered forever."""
+    state = {"sessions": {"s1": {"hash": "", "status": "dry_run", "paid": True, "facts": 0}}}
+    assert sweep._already_swept(state, "s1", "any-hash") is False
+
+    sweep._write_state({"dir": env["dir"]}, {"status": "dry_run",
+                                             "facts": [{"subject": "svc"}]}, "s1")
+    assert not (env["dir"] / "state.json").exists(), "the writer ignores preview results"
+
+
+def test_br_l48fc_skipped_empty_transcript_keeps_the_last_real_sweep(sweep, env, tmp_path):
+    """A refused hook (empty transcript / disallowed source / already swept) is not the last
+    sweep and must not overwrite last_sweep while real sweeps have stopped."""
+    env = {**env, "hermes_home": str(home_with_toggles(tmp_path, ""))}
+    make_db(env["db"], [
+        base_session(),
+        {"id": "empty", "source": "cli", "started_at": 1700.0,
+         "messages": [("user", "x", 1700.0)]},
+    ])
+    res = sweep.run_sweep("s1", extractor=FakeExtractor("svc --port--> 8080"), env=env)
+    assert res["status"] == "ok"
+    st = json.loads((env["dir"] / "state.json").read_text())
+    assert st["last_sweep"]["session"] == "s1" and st["last_sweep"]["status"] == "ok"
+
+    # The hook fires on an empty transcript: skipped, but last_sweep stays the real run.
+    empty_dir = env["dir"]
+    con = sqlite3.connect(env["db"])
+    con.execute("delete from messages where session_id='empty'")
+    con.commit()
+    con.close()
+    res2 = sweep.run_sweep("empty", extractor=FakeExtractor(""), env=env)
+    assert res2["status"] == "skipped" and res2["reason"] == "empty_transcript", res2
+    st2 = json.loads((empty_dir / "state.json").read_text())
+    assert st2["last_sweep"]["session"] == "s1" and st2["last_sweep"]["status"] == "ok", st2["last_sweep"]
