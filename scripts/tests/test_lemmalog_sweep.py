@@ -756,7 +756,8 @@ def test_t48_failed_or_empty_extraction_writes_nothing(sweep, env):
     state = json.loads((env["dir"] / "state.json").read_text())
     rec = state["sessions"]["s1"]
     assert rec["paid"] is True and rec["attempts"] == 2
-    assert state["pending"] >= 1, "the mark cannot advance on a failure"
+    assert state["pending"] == 0 and state["eligible"] == 0, \
+        "br-gx5.179: a paid decision whose re-ask is spent is settled, not pending"
 
 
 # --------------------------------------------------------------------------------- T4.9
@@ -1661,6 +1662,59 @@ def test_br_gx520_liveness_prefers_eligible(tmp_path):
     # a state.json from before this fix still alarms on `pending`
     state.write_text(json.dumps({"pending": 4, "pending_since": old}))
     assert lib.cmd_liveness(state, tmp_path / "ledger3.json", write=False) == 1
+
+
+# ------------------------------------------------------- br-gx5.179: empty state hash
+def test_br_gx5179_settled_paid_error_with_empty_hash_uses_manifest_hash(sweep, env):
+    """A settled paid error written with hash='' must use its manifest hash and not stay eligible."""
+    now = time.time()
+    sid = "paid-empty-hash"
+    make_db(env["db"], [{
+        "id": sid, "source": "cli", "started_at": now - 3600, "ended_at": now - 60,
+        "messages": [("user", "the proxy listens on 8080", now - 500)],
+    }])
+    live = sweep.read_session(env["db"], sid)
+    stamp = sweep._transcript_hash(live["messages"])
+    env["dir"].mkdir(parents=True, exist_ok=True)
+    manifests = env["dir"] / "manifests"
+    manifests.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "session": sid, "status": "error", "reason": "no_facts_kept",
+        "transcript_hash": stamp, "parsed_candidates": 289,
+        "finish_reason": "length", "attempts": 1,
+        "drops_by_reason": {"duplicate_fact": 277},
+    }
+    (manifests / f"{sid}.json").write_text(json.dumps(manifest))
+    state = {"sessions": {sid: {
+        "facts": 0, "status": "error", "reason": "no_facts_kept",
+        "class": "no_facts_kept", "paid": True, "attempts": 2,
+        "finish_reason": "length", "hash": "",
+    }}}
+    (env["dir"] / "state.json").write_text(json.dumps(state))
+
+    assert sweep._already_swept(state, sid, stamp) is False, "empty hash alone does not match"
+    assert sweep.manifest_answer(env, sid, stamp) is True, "manifest hash fills the empty state hash"
+    counts = sweep.pending_counts(env)
+    assert counts["eligible"] == 0 and counts["pending"] == 0, counts
+
+    # The sweep itself must skip it without billing, not send the same transcript again.
+    ex = FakeExtractor("svc --port--> 8080")
+    res = sweep.run_sweep(sid, extractor=ex, env=env)
+    assert res["status"] == "skipped" and res["reason"] == "already_swept", res
+    assert ex.calls == []
+
+    # A retryable paid failure keeps its re-ask even with a matching manifest hash.
+    retryable = {"sessions": {sid: {
+        "status": "error", "reason": "no_facts_kept", "paid": True, "attempts": 1,
+        "parsed_candidates": 0, "finish_reason": "stop", "hash": "",
+    }}}
+    (env["dir"] / "state.json").write_text(json.dumps(retryable))
+    assert sweep.pending_counts(env)["eligible"] == 1, "the one re-ask is still owed"
+
+    # A manifest for DIFFERENT content is a new question: still eligible.
+    (manifests / f"{sid}.json").write_text(json.dumps(dict(manifest, transcript_hash="other")))
+    (env["dir"] / "state.json").write_text(json.dumps(state))
+    assert sweep.pending_counts(env)["eligible"] == 1
 
 
 # ------------------------------------------------------- br-gx5.23: no-facts is auditable
@@ -2678,8 +2732,9 @@ def test_classifier_vocabulary_is_not_a_status(sweep, env):
     res = sweep.run_sweep("s1", extractor=FakeExtractor("clew --status--> component subject"), env=env)
     assert res["facts_written"] == 0, res
     assert res["drops"][0]["reason"] == "process_meta", res["drops"]
-    # a real status still goes through
-    res2 = sweep.run_sweep("s1", extractor=FakeExtractor("clew --status--> running"), env=env)
+    # a real status still goes through; --force re-sweeps the paid no-facts verdict above
+    res2 = sweep.run_sweep("s1", extractor=FakeExtractor("clew --status--> running"),
+                           env=env, force=True)
     assert res2["facts_written"] == 1, res2["drops"]
 
 
@@ -3134,6 +3189,82 @@ def test_min_confidence_filters_before_the_store(sweep, env, tmp_path):
                           env={**env, "hermes_home": str(home)})
     assert res["facts_written"] == 0
     assert [d.get("reason") for d in res["drops"]] == ["below_min_confidence"]
+
+
+def test_br_gx5175_write_policy_reads_memory_block_without_toggles_module(sweep, env, tmp_path, capsys):
+    """No plugin dir must not mean the home's config is ignored (br-gx5.175)."""
+    import sys
+
+    home = tmp_path / "home-no-module"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        "memory:\n"
+        "  provider: lemmalog-memory\n"
+        "  lemmalog_factgen_write_mode: assert\n"
+        "  lemmalog_factgen_min_confidence: 0.6\n", encoding="utf-8")
+    monkeypatch_items = sys.modules.pop("lemmalog_toggles", None)
+    try:
+        policy = sweep.write_policy({"hermes_home": str(home)})
+        assert policy["source"] == "config"
+        assert policy["enabled"] is True, policy
+        assert policy["write_mode"] == "assert" and policy["min_confidence"] == 0.6, policy
+        assert policy["provider_selected"] is True
+
+        # write_mode off in the same home is honoured, not silently turned into assert/off-by-accident
+        (home / "config.yaml").write_text(
+            "memory:\n  provider: lemmalog-memory\n  lemmalog_factgen_write_mode: off\n",
+            encoding="utf-8")
+        off = sweep.write_policy({"hermes_home": str(home)})
+        assert off["enabled"] is True and off["write_mode"] == "off", off
+
+        # assert/assert config actually writes through run_sweep with no plugin module
+        (home / "config.yaml").write_text(
+            "memory:\n  provider: lemmalog-memory\n  lemmalog_factgen_write_mode: assert\n",
+            encoding="utf-8")
+        make_db(env["db"], [base_session()])
+        res = sweep.run_sweep("s1", extractor=FakeExtractor("svc --port--> 8080"),
+                              env={**env, "hermes_home": str(home)})
+        assert res["status"] == "ok" and res["facts_written"] == 1, res
+    finally:
+        if monkeypatch_items is not None:
+            sys.modules["lemmalog_toggles"] = monkeypatch_items
+        else:
+            sys.modules.pop("lemmalog_toggles", None)
+
+
+def test_br_gx5175_provider_missing_vs_config_unreadable_warn_distinctly(sweep, tmp_path, capsys):
+    import sys
+
+    home = tmp_path / "home-no-provider"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        "memory:\n  lemmalog_factgen_write_mode: assert\n", encoding="utf-8")
+    old = sys.modules.pop("lemmalog_toggles", None)
+    try:
+        policy = sweep.write_policy({"hermes_home": str(home)})
+        assert policy["enabled"] is False and policy["source"] == "config", policy
+        err = capsys.readouterr().err
+        assert "no provider key" in err and "capture off" in err, err
+    finally:
+        if old is not None:
+            sys.modules["lemmalog_toggles"] = old
+
+    broken = tmp_path / "home-unreadable"
+    broken.mkdir()
+    (broken / "config.yaml").write_text(
+        "memory:\n  provider: lemmalog-memory\n  not-a-mapping-line\n", encoding="utf-8")
+    if old is not None:
+        sys.modules.pop("lemmalog_toggles", None)
+    try:
+        policy = sweep.write_policy({"hermes_home": str(broken)})
+        assert policy["source"] == "default-unreadable", policy
+        assert policy["enabled"] is True and policy["write_mode"] == "assert", policy
+        err = capsys.readouterr().err
+        assert "config unreadable" in err, err
+        assert "no provider key" not in err
+    finally:
+        if old is not None:
+            sys.modules["lemmalog_toggles"] = old
 
 
 

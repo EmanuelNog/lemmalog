@@ -25,7 +25,8 @@ WHAT IT DOES, IN ORDER
   3. parse the reply, then filter: relation must be FUNCTIONAL-prefixed or
      `exclusive()`-declared AND not MULTI-prefixed (src/agent.rs:481-511 — `tagged` fails
      both, port/path/sha/budget/timeout need a declaration); subject must be
-     system-shaped and not in subjects.deny; object must not be secret-shaped; cap 20;
+     system-shaped and not in subjects.deny; object must not be secret-shaped; intake is
+     uncapped by default (the cap is opt-in for A/B via LEMMALOG_CAP>0, default off);
      confidence 0.4 on every fact.
   4. group the survivors by MESSAGE TIMESTAMP and issue ONE `observe` per group
      (one --ts per call — two values in one call both stay open, measured). Groups are
@@ -2549,32 +2550,222 @@ def future_ts_problem(ts, msg_ts=None, now=None, tolerance=None) -> str | None:
 
 # ------------------------------------------------------------------------------ the sweep
 # ------------------------------------------------------- the shared write seam
-#: What a home without the plugin's toggles module gets: the historical default.
+#: What a home without readable config gets: the historical default.
 DEFAULT_WRITE_POLICY = {"enabled": True, "write_mode": "assert",
                         "min_confidence": 0.0, "writes_require_approval": False}
 
+_WRITE_POLICY_WARNED: set[str] = set()
 
-def _toggles_module(env: dict | None = None):
-    """The plugin's toggles module, when this process can see it.
 
-    The plugin imports it already; the session-close hook finds the repo through the
-    home's ``plugins/lemmalog-memory`` symlink. No module is the normal case for a bare
-    checkout, and then the historical default applies.
-    """
+def _warn_write_policy(message: str) -> None:
+    """Emit one visible warning per distinct problem (br-gx5.175: never silently fall back)."""
+    if message in _WRITE_POLICY_WARNED:
+        return
+    _WRITE_POLICY_WARNED.add(message)
+    try:
+        print(f"lemmalog-factgen-engine: write_policy: {message}", file=sys.stderr)
+    except OSError:
+        pass
+
+
+def _load_toggles_module(env: dict | None = None):
+    """(module_or_None, error) for the home's plugin toggles module (br-gx5.175)."""
     if "lemmalog_toggles" in sys.modules:
-        return sys.modules["lemmalog_toggles"]
+        return sys.modules["lemmalog_toggles"], ""
     home = Path((env or {}).get("hermes_home") or os.environ.get("HERMES_HOME")
                 or (Path.home() / ".hermes"))
     plugin = Path(os.environ.get("LEMMALOG_PLUGIN_DIR") or home / "plugins" / "lemmalog-memory")
-    if (plugin / "lemmalog_toggles.py").exists():
-        if str(plugin) not in sys.path:
-            sys.path.insert(0, str(plugin))
-        try:
-            import lemmalog_toggles
-            return lemmalog_toggles
-        except Exception:
-            return None
-    return None
+    if not (plugin / "lemmalog_toggles.py").exists():
+        return None, ""
+    if str(plugin) not in sys.path:
+        sys.path.insert(0, str(plugin))
+    try:
+        import lemmalog_toggles
+        return lemmalog_toggles, ""
+    except Exception as exc:  # noqa: BLE001 — the caller warns and reads config directly
+        return None, f"toggles import failed ({type(exc).__name__}: {exc})"
+
+
+_TOGGLES_ERROR = ""
+
+
+def _toggles_module(env: dict | None = None):
+    """The plugin's toggles module, when this process can see it; records import errors."""
+    global _TOGGLES_ERROR
+    mod, error = _load_toggles_module(env)
+    _TOGGLES_ERROR = error
+    return mod
+
+
+def _cfg_scalar(raw: str):
+    """One YAML-ish scalar from config.yaml (the engine stays stdlib-only)."""
+    value = raw.strip()
+    if not value:
+        return ""
+    if " #" in value:
+        value = value.split(" #", 1)[0].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1]
+    low = value.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
+def _parse_memory_block(path: Path) -> tuple[dict | None, str]:
+    """Flat depth-1 keys under top-level ``memory:``, or (None, error) when unreadable.
+
+    Mirrors ``lemmalog_memory_provider._parse_memory_block`` but distinguishes a broken
+    block from a missing provider key (br-gx5.175).
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    out: dict = {}
+    in_memory = False
+    child_indent: int | None = None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if raw[0] not in " \t":
+            in_memory = False
+            if ":" not in raw:
+                continue
+            key, _, value = raw.strip().partition(":")
+            if key.strip() != "memory":
+                continue
+            in_memory = True
+            child_indent = None
+            inline = value.strip()
+            if not inline:
+                continue
+            if inline in ("{}", "~", "null"):
+                in_memory = False
+                continue
+            if inline.startswith("{") and inline.endswith("}"):
+                body = inline[1:-1].strip()
+                if not body:
+                    in_memory = False
+                    continue
+                for part in body.split(","):
+                    k, sep, v = part.partition(":")
+                    if not sep or not k.strip():
+                        return None, f"unsupported inline memory block: {inline[:60]}"
+                    out[k.strip()] = _cfg_scalar(v)
+                in_memory = False
+                continue
+            return None, f"unsupported inline memory block: {inline[:60]}"
+        if not in_memory:
+            continue
+        indent = len(raw) - len(raw.lstrip(" \t"))
+        if child_indent is None:
+            child_indent = indent
+        if indent > child_indent:
+            continue  # nested block (e.g. session_hints)
+        if indent < child_indent:
+            return None, "inconsistent indentation in memory block"
+        line = raw.strip()
+        if line.startswith("-") or ":" not in line:
+            return None, f"memory block line is not a key: {line[:60]}"
+        key, _, value = line.partition(":")
+        if not key.strip():
+            return None, "memory block line has no key"
+        out[key.strip()] = _cfg_scalar(value)
+    return out, ""
+
+
+def _read_memory_block(home: Path) -> tuple[dict | None, str]:
+    """(memory mapping | None, error) for *home*/config.yaml, using Hermes' parser if present."""
+    path = home / "config.yaml"
+    try:
+        from hermes_cli.config_backend import read_config_doc
+    except Exception:
+        return _parse_memory_block(path)
+    try:
+        doc = read_config_doc(path)
+    except Exception as exc:  # malformed YAML is an unreadable config, not "no provider"
+        return None, f"{type(exc).__name__}: {exc}"
+    if not isinstance(doc, dict):
+        return None, "config document is not a mapping"
+    block = doc.get("memory")
+    if block is None:
+        return {}, ""
+    if not isinstance(block, dict):
+        return None, "memory block is not a mapping"
+    return dict(block), ""
+
+
+def _cfg_bool(value, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def _cfg_float(value, default: float) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if number != number or not (0.0 <= number <= 1.0):
+        return default
+    return number
+
+
+def _policy_write_mode(block: dict) -> str:
+    """The write mode from the new key or the legacy pair (same rules as lemmalog_toggles)."""
+    def mode_value(value) -> str:
+        if value is False:
+            return "off"
+        text = str(value).strip().lower() if value is not None else ""
+        return text if text in ("off", "propose", "assert") else "assert"
+
+    if "lemmalog_factgen_write_mode" in block and block.get("lemmalog_factgen_write_mode") is not None:
+        return mode_value(block["lemmalog_factgen_write_mode"])
+    has_mode = "lemmalog_capture_mode" in block and block.get("lemmalog_capture_mode") is not None
+    has_assert = "lemmalog_review_assert" in block and block.get("lemmalog_review_assert") is not None
+    if not (has_mode or has_assert):
+        return "assert"
+    mode = mode_value(block["lemmalog_capture_mode"]) if has_mode else "assert"
+    asserted = _cfg_bool(block.get("lemmalog_review_assert"), False) if has_assert else False
+    if mode == "assert" and not asserted:
+        return "propose"
+    return mode
+
+
+def _policy_from_memory(block: dict, home: Path) -> tuple[dict, str]:
+    policy = dict(DEFAULT_WRITE_POLICY)
+    provider_present = "provider" in block and block.get("provider") not in (None, "")
+    if not provider_present:
+        policy["enabled"] = False
+        return policy, f"no provider key in {home / 'config.yaml'} memory block (provider not selected; capture off)"
+    selected = str(block.get("provider")).strip() == "lemmalog-memory"
+    policy["enabled"] = _cfg_bool(block.get("lemmalog_enabled"), True) if selected else False
+    policy["write_mode"] = _policy_write_mode(block)
+    policy["min_confidence"] = _cfg_float(
+        block.get("lemmalog_factgen_min_confidence", 0.0), 0.0)
+    policy["writes_require_approval"] = _cfg_bool(
+        block.get("lemmalog_writes_require_approval", False), False)
+    return policy, ""
 
 
 def write_policy(env: dict | None = None) -> dict:
@@ -2582,20 +2773,85 @@ def write_policy(env: dict | None = None) -> dict:
 
     Single source: ``lemmalog_factgen_lib._observe_groups`` calls this too, so a home
     configured ``off`` or ``propose`` cannot be written by one stage and refused by the
-    other. A home whose toggles cannot be read keeps the default (assert).
+    other. The home's memory block is read directly when the plugin toggles module is
+    absent or broken, and an unreadable config or missing provider key is warned about
+    instead of silently turning capture off (br-gx5.175).
     """
     policy = dict(DEFAULT_WRITE_POLICY)
+    policy["warnings"] = []
+    policy["source"] = "default"
     home = Path((env or {}).get("hermes_home") or os.environ.get("HERMES_HOME")
                 or (Path.home() / ".hermes"))
-    mod = _toggles_module(env)
+    global _TOGGLES_ERROR
+    _TOGGLES_ERROR = ""
+    try:
+        mod = _toggles_module(env)
+        mod_error = _TOGGLES_ERROR
+    except Exception as exc:  # noqa: BLE001 — a broken import must fall back, visibly
+        mod = None
+        mod_error = f"toggles import failed ({type(exc).__name__}: {exc})"
+    if mod_error:
+        message = f"{mod_error}; reading {home / 'config.yaml'} directly"
+        policy["warnings"].append(message)
+        _warn_write_policy(message)
     if mod is not None:
         try:
             t = mod.load(home)
-            policy.update(enabled=bool(t.enabled), write_mode=str(t.write_mode),
-                          min_confidence=float(t.min_confidence),
-                          writes_require_approval=bool(t.writes_require_approval))
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 — fall back to the config block, visibly
+            message = (f"toggles load failed ({type(exc).__name__}: {exc}); "
+                       f"reading {home / 'config.yaml'} directly")
+            policy["warnings"].append(message)
+            _warn_write_policy(message)
+        else:
+            # A module whose own config read failed returns provider_selected=False even
+            # when the home's config selects lemmalog-memory; that used to silently turn
+            # capture off. Trust the home's memory block in that case.
+            override = False
+            config_path = home / "config.yaml"
+            if not getattr(t, "provider_selected", False) and config_path.exists():
+                block, err = _read_memory_block(home)
+                if err or block is None:
+                    override = True  # unreadable config is handled (and warned) below
+                elif str(block.get("provider") or "").strip() == "lemmalog-memory":
+                    message = ("toggles module reported provider not selected but the memory block "
+                               f"selects lemmalog-memory at {config_path}; reading it directly")
+                    policy["warnings"].append(message)
+                    _warn_write_policy(message)
+                    override = True
+            if not override:
+                policy.update(enabled=bool(t.enabled), write_mode=str(t.write_mode),
+                              min_confidence=float(t.min_confidence),
+                              writes_require_approval=bool(t.writes_require_approval))
+                policy["source"] = "toggles"
+                policy["provider_selected"] = bool(getattr(t, "provider_selected", False))
+                if policy["write_mode"] not in ("off", "propose", "assert"):
+                    policy["write_mode"] = "assert"
+                return policy
+
+    config_path = home / "config.yaml"
+    if not config_path.exists():
+        policy["source"] = "default"
+        policy["provider_selected"] = bool(policy["enabled"])
+        if policy["write_mode"] not in ("off", "propose", "assert"):
+            policy["write_mode"] = "assert"
+        return policy
+
+    block, err = _read_memory_block(home)
+    if err or block is None:
+        message = f"config unreadable at {config_path}: {err or 'no memory block'}; using default"
+        policy["warnings"].append(message)
+        _warn_write_policy(message)
+        policy["source"] = "default-unreadable"
+        policy["provider_selected"] = bool(policy["enabled"])
+        return policy
+
+    resolved, warning = _policy_from_memory(block, home)
+    policy.update(resolved)
+    policy["source"] = "config"
+    policy["provider_selected"] = bool(str(block.get("provider") or "").strip() == "lemmalog-memory")
+    if warning:
+        policy["warnings"].append(warning)
+        _warn_write_policy(warning)
     if policy["write_mode"] not in ("off", "propose", "assert"):
         policy["write_mode"] = "assert"
     return policy
@@ -2759,6 +3015,8 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
     if source not in ALLOWED_SOURCES:
         return finish("skipped", "source_not_allowed")
     policy = write_policy(env)
+    for warning in policy.get("warnings") or []:
+        result.setdefault("warnings", []).append(warning)
     if not policy["enabled"] or policy["write_mode"] == "off":
         return finish("skipped", "capture_off")
 
@@ -2819,7 +3077,8 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
             result["bytes_hash"] = stamp
             result["retry_at"] = _session_retry_at(state, session_id)
             return finish("skipped", blocked)
-        if _already_swept(state, session_id, stamp):
+        if _already_swept(state, session_id, stamp,
+                          manifest_hash=_manifest_transcript_hash(env, session_id)):
             result["bytes_hash"] = stamp
             return finish("skipped", "already_swept")
     if elapsed() > budget:
@@ -3889,7 +4148,23 @@ def _retryable_paid(rec: dict) -> bool:
     return int(rec.get("attempts") or 0) < 2
 
 
-def _already_swept(state: dict, session_id: str, stamp: str) -> bool:
+def _manifest_transcript_hash(env: dict, session_id: str) -> str:
+    """The transcript hash recorded in this session's manifest, or '' (br-gx5.179)."""
+    base = (env or {}).get("dir")
+    if not base:
+        return ""
+    path = Path(base) / "manifests" / f"{session_id}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("transcript_hash") or "")
+
+
+def _already_swept(state: dict, session_id: str, stamp: str,
+                   *, manifest_hash: str | None = None) -> bool:
     """True when this exact content has already had its answer.
 
     `status == "ok"` alone is not enough: a run that BILLED and then decided there was nothing
@@ -3897,9 +4172,19 @@ def _already_swept(state: dict, session_id: str, stamp: str) -> bool:
     It used to stay eligible and be billed again on every sweep — the same input, the same
     answer, every time (br-gx5.60). A provider failure is never charged, writes no manifest and
     records no `paid`, so it stays retryable; `--force` re-sweeps on purpose.
+
+    br-gx5.179: older paid-error records were written with an empty `hash` even though the
+    manifest carries the transcript hash. When the state record's hash is empty, fall back to
+    the manifest's `transcript_hash` so a settled answer is not counted eligible forever; the
+    paid/non-retryable verdict below still decides whether it is answered.
     """
     rec = (state.get("sessions") or {}).get(session_id) or {}
-    if not rec or rec.get("hash") != stamp:
+    if not rec:
+        return False
+    recorded = str(rec.get("hash") or "")
+    if not recorded and manifest_hash:
+        recorded = str(manifest_hash)
+    if recorded != stamp:
         return False
     if rec.get("status") == "ok":
         return True
@@ -3913,9 +4198,11 @@ def manifest_answer(env: dict, session_id: str, stamp: str) -> bool:
 
     Reconcile adopted on a manifest-hash match alone, which froze failures as permanently
     answered while the sweep path retried them. A hash match proves a run happened; only
-    `_already_swept` says whether it answered.
+    `_already_swept` says whether it answered. br-gx5.179: a state record with an empty
+    hash falls back to the manifest's own transcript hash.
     """
-    return _already_swept(_read_state(env), session_id, stamp)
+    return _already_swept(_read_state(env), session_id, stamp,
+                          manifest_hash=_manifest_transcript_hash(env, session_id))
 
 
 def _session_retry_at(state: dict, session_id: str) -> float:
@@ -4003,7 +4290,8 @@ def pending_counts(env: dict, state: dict | None = None) -> dict:
             except SweepError:
                 session = None
             if session and _already_swept(state, sid,
-                                          _transcript_hash(session.get("messages") or [])):
+                                          _transcript_hash(session.get("messages") or []),
+                                          manifest_hash=_manifest_transcript_hash(env, sid)):
                 continue
         max_msg_id = int(row["max_msg_id"] or 0)
         if max_msg_id > 0 and max_msg_id <= int((marked.get(sid) or {}).get("max_msg_id") or 0):
