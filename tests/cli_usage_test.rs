@@ -226,6 +226,39 @@ fn a_future_ts_is_refused_because_it_freezes_the_slot() {
 }
 
 #[test]
+fn a_backdated_observe_reports_historical_instead_of_all_zeros() {
+    // br-gx5.134.29: the CLI omitted `historical=`; a correctly recorded backdated fact
+    // printed added=0 updated=0 noop=0 escalations=0 and looked like a dropped line.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let store = std::env::temp_dir().join(format!("lemmalog-historical-{}.snap", std::process::id()));
+    let newer = (now - 60).to_string();
+    let older = (now - 120).to_string();
+    let first = run_with_stdin_env(
+        &["observe", "--facts", "--ts", &newer],
+        "svc --version--> 2.0.0\n",
+        &store,
+    );
+    assert!(first.status.success(), "seed: {}", String::from_utf8_lossy(&first.stderr));
+    let second = run_with_stdin_env(
+        &["observe", "--facts", "--ts", &older],
+        "svc --version--> 1.5.0\n",
+        &store,
+    );
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(second.status.success(), "stderr: {}", String::from_utf8_lossy(&second.stderr));
+    assert_eq!(
+        (second.status.code(), stdout.contains("historical=1")),
+        (Some(0), true),
+        "backdated fact must name historical=1: {stdout}"
+    );
+    assert!(stdout.contains("added=0 updated=0 noop=0"), "stdout: {stdout}");
+    let _ = std::fs::remove_file(&store);
+}
+
+#[test]
 fn a_past_ts_still_writes() {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

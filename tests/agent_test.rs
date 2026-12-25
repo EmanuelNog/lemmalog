@@ -1091,6 +1091,72 @@ fn path_sha_and_note_stay_multi_even_when_declared_exclusive() {
     );
 }
 
+#[test]
+fn noop_in_a_multi_valued_slot_does_not_write_a_sibling_row() {
+    // br-gx5.134.29: the NOOP branch copied open[0], which on a multi-valued slot belongs
+    // to another object; re-asserting an existing value then wrote a duplicate row carrying
+    // the sibling's valid_from (44 -> 45 rows on `exposes`).
+    let mut m = mem("");
+    assert_eq!(m.observe_at("svc --likes--> alpha", 1000).added, 1);
+    assert_eq!(m.observe_at("svc --likes--> beta", 2000).added, 1);
+    m.maintain(2000);
+    let before = slot_edges(&m);
+    assert_eq!(before.len(), 2, "{before:?}");
+
+    // re-assert BOTH objects at a later time; whichever is not open[0] used to duplicate
+    let a = m.observe_at("svc --likes--> alpha", 3000);
+    let b = m.observe_at("svc --likes--> beta", 4000);
+    assert_eq!((a.noop, a.added), (1, 0), "alpha re-observe: {a:?}");
+    assert_eq!((b.noop, b.added), (1, 0), "beta re-observe: {b:?}");
+
+    let mut after = slot_edges(&m);
+    after.sort();
+    assert_eq!(
+        after.len(),
+        2,
+        "re-observing must not grow the slot with a forged row: {after:?}"
+    );
+    assert!(
+        after.contains(&("alpha".to_string(), 1000, i64::MAX)),
+        "alpha must keep its own valid_from: {after:?}"
+    );
+    assert!(
+        after.contains(&("beta".to_string(), 2000, i64::MAX)),
+        "beta must keep its own valid_from: {after:?}"
+    );
+}
+
+/// Regression, br-gx5.134.34. One batch may carry the old then the new value for a
+/// measurement slot at the same valid_from; the engine must not keep both open.
+#[test]
+fn measurement_slot_is_functional_by_exact_name() {
+    let mut m = mem("");
+    let first = m.observe_at("1920x1080 image --rendered_cells--> 57x16", 1000);
+    assert_eq!((first.added, first.updated), (1, 0), "{first:?}");
+    let second = m.observe_at("1920x1080 image --rendered_cells--> 160x45", 1000);
+    assert_eq!((second.added, second.updated), (0, 1), "{second:?}");
+    m.maintain(1000);
+    assert_eq!(
+        m.ask("current(\"1920x1080 image\", \"rendered_cells\", O)").unwrap(),
+        vec!["O=160x45".to_string()],
+        "only the newest reading stays current"
+    );
+    let rows = slot_edges(&m);
+    assert!(
+        rows.contains(&("57x16".to_string(), 1000, 1000)),
+        "old reading must be closed at the same valid_from, not deleted: {rows:?}"
+    );
+    assert!(
+        rows.contains(&("160x45".to_string(), 1000, i64::MAX)),
+        "new reading must be the open edge: {rows:?}"
+    );
+    // exact names only: `rendered` is not a measurement slot
+    let mut plain = mem("");
+    plain.observe_at("1920x1080 image --rendered--> v1", 1000);
+    let r = plain.observe_at("1920x1080 image --rendered--> v2", 2000);
+    assert_eq!((r.added, r.escalations.len()), (1, 1), "{r:?}");
+}
+
 /// Regression found 2026-11-29 while auditing b25e68b (unicode single tokens).
 /// `secret_shaped` sliced `&s[4..]` before checking for the AKIA/ASIA prefix,
 /// so a 5-byte word whose 4th byte is mid-character — `café`, `ação` — panicked

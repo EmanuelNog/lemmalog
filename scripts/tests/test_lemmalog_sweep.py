@@ -849,11 +849,11 @@ def test_rendered_cells_is_a_functional_slot(sweep):
 
 
 def test_rendered_cells_same_timestamp_batch_keeps_one_current_value(sweep, env):
-    """The same measurement twice in one batch must not leave two current values.
+    """The same measurement twice in one batch must leave one current value, the newest.
 
-    This is the live 10:46 batch: the extractor saw 57x16 then 160x45 and wrote both because
-    the relation was undeclared. With the measurement slot functional, `_observe_groups`
-    keeps the first candidate and reports the second as a same-ts contradiction.
+    This is the live 10:46 batch: the extractor saw 57x16 then 160x45 and wrote both.
+    The measurement relations are functional in the engine as well as the sweep, so the
+    ordered same-ts batch closes the old value and keeps 160x45 current.
     """
     make_db(env["db"], [base_session()])
     res = sweep.run_sweep(
@@ -864,7 +864,16 @@ def test_rendered_cells_same_timestamp_batch_keeps_one_current_value(sweep, env)
     assert res["status"] == "ok", res
     values = [row for row in current(env["store"])
               if row[0] == "1920x1080 image" and row[1] == "rendered_cells"]
-    assert len(values) == 1, values
+    assert values == [("1920x1080 image", "rendered_cells", "160x45")], values
+    rendered = [e for e in edges(env["store"])
+                if e[0] == "1920x1080 image" and e[1] == "rendered_cells"]
+    old = [e for e in rendered if e[2] == "57x16"]
+    assert len(old) == 1 and old[0][3] == old[0][4] and old[0][4] != 2**63 - 1, rendered
+    # the injected context must not show two current readings for one slot
+    ctx = run_cli(env["store"], "context",
+                  "--query", "1920x1080 image rendered_cells", "--budget", "900").stdout
+    hits = [ln for ln in ctx.splitlines() if ln.startswith("current(1920x1080 image")]
+    assert hits == ["current(1920x1080 image, rendered_cells, 160x45)"], hits
 
 
 def test_relation_verdict_rejects_undeclared_lookalikes(sweep):
@@ -927,8 +936,9 @@ def test_t54_no_inverted_intervals_after_any_sweep(sweep, env):
     assert closed == [("svc", "port", "9999", 5000, 9000, closed[0][5])], closed
 
 
-def test_same_ts_conflict_refused(sweep, env):
-    """Two values for one slot at one message timestamp: the engine would keep BOTH open."""
+def test_same_ts_conflict_keeps_newest_and_closes_old(sweep, env):
+    """Two values for one slot at one message timestamp: the later line wins and the
+    earlier one is closed, not dropped and not left open beside the new one."""
     make_db(env["db"], [{
         "id": "s1", "source": "cli", "system_prompt": "sys", "started_at": 4000.0,
         "messages": [("user", "svc port 8080 or 8081?", 4000.0)],
@@ -936,10 +946,12 @@ def test_same_ts_conflict_refused(sweep, env):
     res = sweep.run_sweep("s1", extractor=FakeExtractor(
         "svc --port--> 8080\nsvc --port--> 8081"), env=env)
     open_rows = [e for e in edges(env["store"]) if e[4] == 2**63 - 1]
-    assert len(open_rows) == 1, open_rows
-    assert res["facts_written"] == 1
+    assert len(open_rows) == 1 and open_rows[0][2] == "8081", open_rows
+    closed = [e for e in edges(env["store"]) if e[4] != 2**63 - 1]
+    assert [(e[0], e[1], e[2]) for e in closed] == [("svc", "port", "8080")], closed
+    assert res["facts_written"] == 2
     assert {f["object"]: f.get("reason") for f in res["facts"]} == {
-        "8080": None, "8081": "same_ts_conflict"}
+        "8080": None, "8081": None}
 
 
 # ------------------------------------------------------------------------------ manifest
@@ -3062,6 +3074,62 @@ def test_current_value_slot_rejects_an_aggregate_phrase_and_accepts_a_path(sweep
     assert sweep.gate_fact(pth, _msgs("store ~/.hermes/data/lemmalog/memory.snap")) == ""
 
 
+def test_current_value_gate_keeps_config_boolean_and_enum_defaults(sweep, gates_on):
+    """br-gx5.134.27: the six config defaults the session was asked to list were dropped 0/6."""
+    for obj in ("true", "false", "assert", "off", "post", "full"):
+        fact = {"subject": "lemmalog_capture_mode", "relation": "current_value",
+                "object": obj, "line": "x"}
+        assert sweep.gate_fact(fact, _msgs(f"lemmalog_capture_mode: {obj}")) == "", obj
+    # an aggregate phrase is still a summary, not a value
+    fact = {"subject": "pool_b", "relation": "current_value",
+            "object": "300 prompts 129 sessions", "line": "x"}
+    assert sweep.gate_fact(fact, _msgs("pool_b: 300 prompts 129 sessions")) \
+        == "gate:shape:current_value"
+
+
+def test_ui_fragment_keeps_decimals_and_still_refuses_clock_readouts(sweep):
+    assert sweep.ui_fragment_problem({"relation": "current_value", "object": "0.0",
+                                      "subject": "lemmalog_capture_min_confidence"}) == ""
+    assert sweep.ui_fragment_problem({"relation": "current_value", "object": "0.4",
+                                      "subject": "llm"}) == ""
+    assert sweep.ui_fragment_problem({"relation": "status", "object": "13:44:07",
+                                      "subject": "gateway"}) == "ui_fragment"
+
+
+def test_bare_quantity_keeps_decimal_config_defaults_but_drops_measurements(sweep):
+    """br-gx5.134.27: 180.0 / 0.4 / 3600.0 are stated defaults; 0.017 is a measurement."""
+    facts = [
+        {"subject": "memory.lemmalog_precompress_timeout", "relation": "defaults_to",
+         "object": "180.0"},
+        {"subject": "lemmalog-memory", "relation": "default_confidence", "object": "0.4"},
+        {"subject": "lemmalog_curate.py", "relation": "run_stale_s", "object": "3600.0"},
+        {"subject": "lemmalog_capture_min_confidence", "relation": "current_value",
+         "object": "0.0"},
+        {"subject": "hermes-core-development", "relation": "current_value", "object": "0.017"},
+    ]
+    kept, drops = sweep._filter_facts(facts, set(), set(), set())
+    assert [f["object"] for f in kept] == ["180.0", "0.4", "3600.0", "0.0"], kept
+    assert [d["reason"] for d in drops] == ["bare_quantity"], drops
+    assert drops[0]["object"] == "0.017"
+
+
+def test_table_cell_does_not_drop_a_capability_or_command(sweep):
+    messages = [{"role": "assistant", "content":
+                 "| name | value |\n| --- | --- |\n| pause | pause_it |\n| 3 ms | x |\n"}]
+    cells = sweep.table_cell_objects(messages)
+    assert "pause" in cells and "3 ms" in cells
+    facts = [
+        {"subject": "lemmalog_curate", "relation": "supports", "object": "pause"},
+        {"subject": "lemmalog_curate.py", "relation": "command",
+         "object": "python -m lemmalog_curate status"},
+        {"subject": "pipeline", "relation": "current_value", "object": "3 ms"},
+    ]
+    kept, drops = sweep._filter_facts(facts, set(), set(), set(), table_cells=cells)
+    assert [(f["relation"], f["object"]) for f in kept] == [
+        ("supports", "pause"), ("command", "python -m lemmalog_curate status")], kept
+    assert [d["reason"] for d in drops] == ["table_cell"], drops
+
+
 def test_apply_gates_counts_rejections_by_reason_and_can_be_switched_off(sweep, monkeypatch):
     facts = [
         {"subject": "a", "relation": "status", "object": "failed", "line": "1"},
@@ -3082,6 +3150,35 @@ def test_review_instruction_refuses_self_hedged_objects(sweep):
     text = sweep.REVIEW_INSTRUCTION.lower()
     for word in ("unconfirmed", "estimate", "probably", "likely"):
         assert word in text
+
+
+def test_review_instruction_asks_the_four_quote_questions_in_order(sweep):
+    """R1 (br-gx5.134.11): quote-first checklist, then the two new drop routes."""
+    text = sweep.REVIEW_INSTRUCTION.lower()
+    checks = [
+        "1. does the quote contain",
+        "2. is the quote's subject",
+        "3. is the value durable",
+        "4. is this a key-name-only twin",
+    ]
+    at = [text.index(c) for c in checks]
+    assert at == sorted(at), at
+    assert "extractor's quote" in text and "quote" in text
+    assert "key=value" in text and "code_only" in text
+    assert "code default" in text
+    assert "drop <the original fact line>" in text and "code_only <the original fact line>" in text
+
+
+def test_review_verdicts_parse_code_only_as_a_separate_route(sweep):
+    v = sweep.parse_review_verdicts(
+        "KEEP a --port--> 1\n"
+        "DROP b --path--> /x :: not stated\n"
+        "CODE_ONLY c --timeout--> 20 :: source default")
+    assert v["c --timeout--> 20"][0] is False
+    assert v["c --timeout--> 20"][1].startswith("code_only")
+    assert "source default" in v["c --timeout--> 20"][1]
+    assert v["a --port--> 1"] == (True, "")
+    assert v["b --path--> /x"][0] is False
 
 
 def test_prompt_prune_drops_the_personal_memory_lines(sweep, monkeypatch):

@@ -14,13 +14,18 @@ only appears inside a *different* path component is not a match.
 """
 from __future__ import annotations
 
+import os
 import re
 
-HOME = "/home/agentuser"
+#: The host's home, read from the environment rather than baked in: this module is shared by the
+#: gold gate and the judge and must run on any machine (portability-lint: no literal host home in
+#: scripts/). USER and HERMES_HOME stay derived from HOME so the spellings cannot drift apart.
+HOME = os.environ.get("HOME") or os.path.expanduser("~")
+USER = os.path.basename(HOME)
 
 #: Values we actually know on this host. An unresolved placeholder (`<tree>`) is
 #: not a value: it stays literal and matches only another identical placeholder.
-KNOWN_VARS = {"HOME": HOME, "USER": "agentuser", "HERMES_HOME": HOME + "/.hermes"}
+KNOWN_VARS = {"HOME": HOME, "USER": USER, "HERMES_HOME": HOME + "/.hermes"}
 
 #: The spellings that compose a path from the profile home. Only these can be
 #: completed from a repo-relative mention: the extractor wrote them relative.
@@ -76,6 +81,67 @@ def parse_loss_reason(relation: str, obj: str) -> str:
     if rel in ("schedule", "cron", "interval") and re.fullmatch(r"\d{1,2}", o):
         return "parse_loss"
     return ""
+
+
+#: Bare-quantity policy shared by the extraction sweep and the judge-side gates
+#: (br-gx5.134.28). Before this module owned it, the sweep kept bare integers
+#: (except transcript table cells) and dropped decimal/unit quantities, while
+#: judge-side `degenerate_reason` did the opposite: it dropped bare integers under
+#: non-numeric relations and kept decimals. One predicate now decides for both.
+NUMERIC_RELATIONS = frozenset({
+    "port", "budget", "timeout", "size_bytes", "limit", "threshold",
+    "schedule", "interval", "max_min",
+})
+#: The numeric noun may live in the relation or the subject: config defaults name
+#: it in the subject (`memory.lemmalog_precompress_timeout`) or relation
+#: (`default_confidence`, `run_stale_s`). A decimal with no such noun is still a
+#: measurement (`current_value 0.017`).
+_NUMERIC_SLOT_RE = re.compile(
+    r"(timeout|threshold|confidence|budget|ttl|max_age|stale|default)", re.I
+)
+_BARE_INTEGER_RE = re.compile(r"^\s*[-+]?\d+\s*$")
+_QUANTITY_RES = (
+    re.compile(r"^\s*[-+]?\d+[.,]\d+\s*(%|ms|us|kb|mb|gb|tb)?\s*$", re.I),
+    re.compile(r"^\s*[-+]?\d+\s*(%|ms|us|kb|mb|gb|tb)\s*$", re.I),
+    _BARE_INTEGER_RE,
+)
+
+
+def is_bare_integer(text: str) -> bool:
+    """A number with no unit and no noun (`8080`, `131072`)."""
+    return bool(_BARE_INTEGER_RE.match((text or "").strip()))
+
+
+def is_bare_quantity(text: str) -> bool:
+    """True for a measurement with no noun: `0.00`, `-1.5`, `100%`, `3 ms`, `1,234`."""
+    t = (text or "").strip()
+    return any(p.match(t) for p in _QUANTITY_RES)
+
+
+def is_numeric_slot(relation: str, subject: str = "") -> bool:
+    """True when the relation or subject names a numeric slot/config default."""
+    rel = (relation or "").strip().lower()
+    subj = (subject or "").strip().lower()
+    return (rel in NUMERIC_RELATIONS
+            or bool(_NUMERIC_SLOT_RE.search(rel) or _NUMERIC_SLOT_RE.search(subj)))
+
+
+def bare_quantity_reason(relation: str, obj: str, subject: str = "") -> str:
+    """Single quantity policy for both the sweep and the judge gates.
+
+    - a numeric slot keeps integers, decimals and unit quantities (config defaults
+      like `180.0`, `0.4`, `3600.0` are stated values, not bare measurements);
+    - a bare integer elsewhere is kept as a value (`current_value 8080`); whether it
+      was only a table cell is a provenance question, handled by the sweep's
+      transcript table_cell gate;
+    - a decimal/unit quantity with no numeric noun is a measurement: `bare_quantity`.
+    """
+    t = (obj or "").strip()
+    if not t or not is_bare_quantity(t):
+        return ""
+    if is_numeric_slot(relation, subject) or is_bare_integer(t):
+        return ""
+    return "bare_quantity"
 
 
 def expand(text: str) -> str:

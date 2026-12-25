@@ -206,6 +206,50 @@ The CLI prints it on stderr after `false`; MCP appends it to the answer.
 
 ---
 
+## 11. A NOOP re-declares its own edge, and the CLI names `historical=`
+
+**Upstream:** the NOOP branch in `apply_update` clones `open[0]` and substitutes the
+object. On a multi-valued slot `open[0]` can be a sibling object, so re-asserting an
+existing value writes a duplicate row with the sibling's `valid_from` (measured:
+`lemmalog_curate.py --exposes--> sha256_file` on a 44-value slot: 44 → 45 rows). And
+`observe` prints `added/updated/noop/escalations/suppressed` only: a backdated fact that
+lands as closed history reports all zeros, indistinguishable from a dropped line.
+
+**Ours:** the NOOP branch re-declares `open.iter().find(|k| k[2] == obj)` (the matching
+key), never `open[0]`, so the row keeps its own `valid_from`. The CLI and MCP
+observe line append `historical={}` at the END (after `suppressed=`), so the sweep's
+prefix parser and old lines keep working.
+
+**Files:** `src/agent.rs` (`apply_update` NOOP branch), `src/bin/lemmalog-cli.rs`,
+`src/bin/lemmalog-mcp.rs`.
+
+**Tests:** `tests/agent_test.rs::noop_in_a_multi_valued_slot_does_not_write_a_sibling_row`,
+`tests/cli_usage_test.rs::a_backdated_observe_reports_historical_instead_of_all_zeros`.
+
+---
+
+## 12. Measurement slots are functional by exact name
+
+**Upstream:** `apply_update` decides functional relations only from a prefix list
+(`status`, `phone`, `address`, `email`, `version`, `value_of`, `current_value`). A
+measurement relation the extraction sweep declares functional (`rendered_cells`,
+`rendered_as`, `renders_as`, `rendered_before`, `rendered_after`) was therefore
+multi-valued in the engine: two values in one same-timestamp batch both stayed
+open and current (live 10:46 batch: `1920x1080 image --rendered_cells--> 57x16`
+and `160x45`).
+
+**Ours:** `src/agent.rs` adds an exact-name `FUNCTIONAL_EXACT` list beside the
+prefix list; a later assertion closes the earlier same-ts value (`valid_to =
+valid_from`) and the newest stays current. Exact match keeps `rendered` and
+other lookalikes multi. The sweep's `FUNCTIONAL_RELATIONS` matches this list.
+
+**Files:** `src/agent.rs` (`apply_update` FUNCTIONAL check).
+
+**Tests:** `tests/agent_test.rs::measurement_slot_is_functional_by_exact_name`;
+`scripts/tests/test_lemmalog_sweep.py::test_rendered_cells_same_timestamp_batch_keeps_one_current_value`.
+
+---
+
 ## Encoding a multi-valued fact that also needs revision
 
 `exclusive("rel")` matches the relation name **exactly** — `apply_update` looks

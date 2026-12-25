@@ -256,12 +256,15 @@ future-dated fact freezes its slot until real time catches up",
             println!(
                 // The sweep parses this line with `added=.. updated=.. noop=.. escalations=..`:
                 // new fields go at the END, or every count silently reads zero (br-gx5.85).
-                "added={} updated={} noop={} escalations={} suppressed={}",
+                // br-gx5.134.29: a backdated fact reported all zeros and read as a no-op;
+                // `historical=` names the closed-history outcome without moving any field.
+                "added={} updated={} noop={} escalations={} suppressed={} historical={}",
                 report.added,
                 report.updated,
                 report.noop,
                 report.escalations.len(),
-                report.suppressed
+                report.suppressed,
+                report.historical
             );
             for d in dropped.iter().take(5) {
                 println!("dropped: {} ({})", d.0, d.1);

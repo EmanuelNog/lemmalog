@@ -516,11 +516,12 @@ fn tool_call_inner(state: &mut State, name: &str, args: &J, path: Option<&str>) 
             }
             mem.maintain(now);
             let mut out = format!(
-                "added={} updated={} noop={} escalations={}",
+                "added={} updated={} noop={} escalations={} historical={}",
                 report.added,
                 report.updated,
                 report.noop,
-                report.escalations.len()
+                report.escalations.len(),
+                report.historical
             );
             for e in report.escalations.iter().take(3) {
                 out.push_str(&format!("\nescalation: {e}"));

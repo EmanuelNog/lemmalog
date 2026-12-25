@@ -1367,9 +1367,12 @@ def relation_shape_problem(relation: str, obj: str) -> str:
         # bead). A status must NAME a state, so the accepted half stays a closed set.
         return "" if low & STATUS_STATE_WORDS else "shape"
     if relation == "current_value":
-        # A current value is one concrete token (path, url, port, date, number, budget). An
-        # aggregate phrase is a summary of output, not a value the store can supersede.
-        return "" if shape in SHAPED else "shape"
+        # A current value is one concrete token (path, url, port, date, number, budget) OR a
+        # one-token state/bool/enum such as the config defaults `true`/`false`/`assert`/`off`/
+        # `post` (br-gx5.134.27: the shape gate dropped the literal answer to a config-table
+        # session, 6/6 sampled rows). An aggregate phrase is a summary of output, not a value
+        # the store can supersede, so only `prose`/`empty` are refused here.
+        return "" if shape in SHAPED or shape == "unshaped" else "shape"
     return ""
 
 
@@ -1511,7 +1514,7 @@ def parse_facts(text: str) -> list[dict]:
                 subj = subj[1:-1].strip()
             if len(obj) > 1 and obj.startswith(needle) and obj.endswith(needle):
                 obj = obj[1:-1].strip()
-        fact = {"line": line, "subject": subj, "relation": rel, "object": obj,
+        fact = {"line": line, "body": body, "subject": subj, "relation": rel, "object": obj,
                 "confidence": _fact_confidence(m.group("conf")),
                 "quote": quote, "msg_index": msg_index}
         if not quote:
@@ -1529,10 +1532,11 @@ _SPACED_ALLOWED = set("_-' /.:#")
 _SANITIZE_RE = re.compile(r"[^A-Za-z0-9_\-'/.:# ]+")
 
 
-#: A spinner, a clock readout or a keystroke is the UI talking, not state (br-gx5.128). The
-#: block printed `pc2-desktop-node2-windows --status--> 00:5x` and `session --value_of--> /new`
-#: to every session, because nothing upstream refused them.
-_CLOCK_FRAGMENT = re.compile(r"^\d{1,2}[:.]\d{1,2}x?(?:\s*[ap]m)?$", re.I)
+#: A spinner, a clock readout or a keystroke is the UI talking, not state (br-gx5.128).
+#: The block printed `pc2-desktop-node2-windows --status--> 00:5x` and `session --value_of--> /new`
+#: to every session, because nothing upstream refused them. A colon is the clock marker: a
+#: decimal (0.0, 0.4) is a value, not a clock readout (br-gx5.134.27).
+_CLOCK_FRAGMENT = re.compile(r"^\d{1,2}:\d{1,2}(?::\d{2})?x?(?:\s*[ap]m)?$", re.I)
 _UI_TOKENS = {
     "/new", "/clear", "/compact", "/help", "/quit", "/exit", "esc", "escape", "enter", "tab",
     "ctrl+c", "ctrl-c", "shift+tab", "q", "quit", "y/n", "none", "...", "…",
@@ -1692,31 +1696,24 @@ CLASSIFIER_VALUES = frozenset({"component subject", "generic subject", "subject"
 #: meaningfully. A plain integer is deliberately NOT matched: `svc --current_value--> 8080` is a
 #: port and `105` can be an identifier, and `test_br_gx532` plus `test_a_count_is_not_a_state`
 #: both pin that distinction. What marks a cell is a decimal fraction or a unit with no noun.
-#: Exactly ONE decimal separator (so `1.2.3` is a version, not a number) or an explicit unit.
-_QUANTITY_RES = (
-    re.compile(r"^\s*[-+]?\d+[.,]\d+\s*(%|ms|us|kb|mb|gb|tb)?\s*$", re.I),
-    re.compile(r"^\s*[-+]?\d+\s*(%|ms|us|kb|mb|gb|tb)\s*$", re.I),
-    # A bare integer is a cell too (`| lemmalog | 0 |`). `1.2.3` cannot match (dots), and an
-    # address cannot match (colons) — the port exemption is the filter's job, not this one.
-    re.compile(r"^\s*[-+]?\d+\s*$"),
-)
+#: br-gx5.134.28: the predicate and the quantity policy now live in the shared
+#: object_norm module, so the sweep and the judge-side gates cannot disagree.
 
 
 def is_bare_quantity(text: str) -> bool:
-    """True for a measurement with no noun: `0.00`, `-1.5`, `100%`, `3 ms`, `1,234`.
-
-    `1.2.3` (a version) and `127.0.0.1:8099` (an address) stay out, but a BARE integer is a
-    quantity too: a port is exempt by its relation (#NUMERIC_RELATIONS), not by the predicate,
-    so a stray number cannot slip through under any relation (br-gx5.98/.104).
-    """
-    t = (text or "").strip()
-    return any(p.match(t) for p in _QUANTITY_RES)
+    """True for a measurement with no noun: `0.00`, `-1.5`, `100%`, `3 ms`, `1,234`."""
+    return _object_norm().is_bare_quantity(text)
 
 
-#: Relations whose object IS a number by definition. The noun lives in the relation, so
-#: `port 8099` is state while `current_value 8099` may still be a table cell. Scoped to the one
-#: relation a test pins — widening this is a service decision, not a guard (br-gx5.104).
-NUMERIC_RELATIONS = frozenset({"port"})
+def is_numeric_slot(relation: str, subject: str = "") -> bool:
+    """True when the relation or subject names a numeric slot/config default."""
+    return _object_norm().is_numeric_slot(relation, subject)
+
+
+#: Relations that assert a capability/command, never a table cell (br-gx5.134.27).
+#: `lemmalog_curate --supports--> pause` and `--command--> python -m lemmalog_curate status`
+#: were dropped 0/4 sampled because the token also lived in a `|`-table in the transcript.
+CAPABILITY_RELATIONS = frozenset({"supports", "command"})
 
 
 def table_cell_objects(messages) -> set[str]:
@@ -1743,16 +1740,9 @@ def table_cell_objects(messages) -> set[str]:
     return {cell for cell in in_pipe if cell not in in_plain}
 
 
-_BARE_INTEGER_RE = re.compile(r"^\s*[-+]?\d+\s*$")
-
-
 def is_bare_integer(text: str) -> bool:
-    """A number with no unit and no noun (`8080`, `131072`).
-
-    On its own this is NOT enough to drop: `current_value 8080` is real state. Only the
-    transcript can say whether the number was a table cell (br-gx5.104).
-    """
-    return bool(_BARE_INTEGER_RE.match((text or "").strip()))
+    """A number with no unit and no noun (`8080`, `131072`) — shared policy, object_norm."""
+    return _object_norm().is_bare_integer(text)
 
 
 def is_volatile_counter(text: str) -> bool:
@@ -1990,19 +1980,20 @@ def _filter_facts(parsed: list[dict], declared, allow: set[str], deny: set[str],
             drops.append(_drop_row(fact, "volatile_counter"))
             continue
         if (obj_problem is None and table_cells
-                and str(fact.get("object") or "").strip() in table_cells):
+                and str(fact.get("object") or "").strip() in table_cells
+                and str(fact.get("relation") or "").strip() not in CAPABILITY_RELATIONS):
             # Reason before bare_quantity: "cell of a tool table" says WHERE it came from, and
             # that is the diagnosis the next reader needs (br-gx5.104).
             drops.append(_drop_row(fact, "table_cell"))
             continue
         obj_text = str(fact.get("object") or "")
+        # br-gx5.134.28: one shared bare-quantity policy decides for the sweep and
+        # the judge-side gates. Numeric slots keep decimals/units (config defaults);
+        # bare integers are values; only a decimal/unit with no noun is bare_quantity.
         if (obj_problem is None
-                and is_bare_quantity(obj_text)
-                # A unit or a decimal fraction has no noun of its own → dropped. A bare
-                # INTEGER is only a cell when the transcript says so (table_cell above);
-                # `current_value 8080` is a value the assistant asserted (br-gx5.98/.104).
-                and not is_bare_integer(obj_text)
-                and str(fact.get("relation") or "").strip().lower() not in NUMERIC_RELATIONS):
+                and _object_norm().bare_quantity_reason(
+                    str(fact.get("relation") or ""), obj_text,
+                    str(fact.get("subject") or "")) == "bare_quantity"):
             drops.append(_drop_row(fact, "bare_quantity"))
             continue
         if obj_problem:
@@ -3415,8 +3406,13 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
                                    for f in groups[ts])
             continue
         batch, per_fact = [], []
-        seen: dict[tuple[str, str], str] = {}
         seen_multi: set[tuple[str, str, str]] = set()
+        # br-gx5.134.34: one observe call applies its lines in order at one `--ts`, so
+        # a same-timestamp group can carry an old then a new value for one functional
+        # slot. Keep that order: the engine closes each earlier value and leaves the
+        # newest current. `slot_objs` is the simulated set of open objects per slot
+        # (the pre-group open rows, then each line already queued in this batch).
+        slot_objs: dict[tuple[str, str], set[str]] = {}
         for fact in groups[ts]:
             slot = (fact["subject"], fact["relation"])
             open_rows = open_map.get(slot) or []
@@ -3428,6 +3424,7 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
                 pair = (fact["subject"], fact["relation"], fact["object"])
                 if pair in seen_multi or any(obj == fact["object"] for obj, _vf in open_rows):
                     per_fact.append((fact, "noop", ""))
+                    batch.append(fact)
                     continue
                 seen_multi.add(pair)
                 batch.append(fact)
@@ -3436,17 +3433,17 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
             if ts < newest[1]:
                 per_fact.append((fact, "skipped", "older_than_open_edge"))
                 continue
-            if ts == newest[1] and newest[0] is not None and newest[0] != fact["object"]:
-                # two values at one ts both stay open in the engine; the second is a
-                # silent contradiction, so it is refused rather than written
-                per_fact.append((fact, "skipped", "same_ts_conflict"))
+            state = slot_objs.setdefault(
+                slot, {obj for obj, vf in open_rows if vf <= ts})
+            if fact["object"] in state:
+                # already open (or repeated in this batch): engine answers noop; send it so
+                # the reported count and the store's own report agree.
+                per_fact.append((fact, "noop", ""))
+                batch.append(fact)
                 continue
-            if slot in seen and seen[slot] != fact["object"]:
-                per_fact.append((fact, "skipped", "same_ts_conflict"))
-                continue
-            seen[slot] = fact["object"]
-            kind = ("noop" if newest[0] == fact["object"]
-                    else "updated" if newest[0] is not None else "added")
+            kind = "updated" if state else "added"
+            state.clear()
+            state.add(fact["object"])
             batch.append(fact)
             per_fact.append((fact, kind, ""))
         if batch:
@@ -3506,37 +3503,65 @@ def run_sweep(session_id: str, *, extractor=None, env: dict | None = None, force
 
 
 
-REVIEW_INSTRUCTION = """You are the reviewer of extracted facts before they are stored. Judge every line below.
+REVIEW_INSTRUCTION = """You are the reviewer of extracted facts before they are stored. Judge every candidate below.
 
-DROP a line when:
-- its value is not stated verbatim in the session turns (it was inferred from code, a default, a diff,
-  a table, or from the summary instead of the turns);
-- its subject is not the thing the turns say the value belongs to;
-- the value is volatile (a pid, a start time, a row or unread count, a transient health check);
+Each candidate is shown as its fact line followed by the extractor's QUOTE (the verbatim evidence the
+extractor read, with its message index). Use that QUOTE as the evidence; consult the conversation
+only when no quote is supplied.
+
+Ask these four questions, in this order, for every candidate:
+1. Does the quote contain the fact's object? If the quote does not contain the object verbatim, DROP.
+2. Is the quote's subject the fact's subject? A quote about a different subject, or a generic stand-in
+   (host, user, system, server), does not support this subject: DROP.
+3. Is the value durable (config, declaration, version, path, commit, port assignment) or a passing
+   observation (pid, uptime, count, health/status probe, transient state)? Passing state: DROP.
+4. Is this a key-name-only twin of a value fact in the same batch (same subject and a key=value or
+   value twin for that key)? If so DROP it — the value fact carries both key and value.
+
+DROP a line also when:
+- its value is only a code default (an os.environ/argparse/fallback default, a source literal, or a
+  config default read from code) and was never stated in the conversation: answer CODE_ONLY instead
+  of KEEP or DROP, so it is routed to code_only rather than silently deleted;
 - its object carries its own hedge or qualifier ("unconfirmed", "estimate", "probably", "likely",
   "maybe", "TBD") — a guess is not a stated value, even when the turn says it;
 - it is a paraphrase of the summary rather than a value the turns state.
 
-KEEP a line when the session turns state that value for that subject, even if the wording differs.
+KEEP a line when the conversation states that value for that subject, even if the wording differs.
 
-Reply one line per input line, in the same order, exactly one of:
-KEEP <the original line>
-DROP <the original line> :: <short reason>
+Reply one line per input candidate, in the same order, exactly one of:
+KEEP <the original fact line>
+DROP <the original fact line> :: <short reason>
+CODE_ONLY <the original fact line> :: <short reason>
 No other text, no numbering, no markdown."""
 
 
 def parse_review_verdicts(text: str) -> dict[str, tuple[bool, str]]:
-    """line -> (keep, reason). Unparseable replies keep everything (fail open)."""
+    """line -> (keep, reason). Unparseable replies keep everything (fail open).
+
+    `CODE_ONLY <line> :: reason` (R1, br-gx5.134.11) is a third outcome routed apart from
+    a plain DROP: it returns ``(False, "code_only[:: reason]")`` so existing keep/drop
+    callers stay fail-open and the mid-session writer can count it in its own bucket.
+    """
     out: dict[str, tuple[bool, str]] = {}
     for raw in (text or "").splitlines():
         line = raw.strip().strip("`")
         if not line:
             continue
-        m = re.match(r"^(KEEP|DROP)\s+(.*?)(?:\s*::\s*(.*))?$", line, re.I)
+        m = re.match(r"^(KEEP|DROP|CODE_ONLY)\s+(.+)$", line, re.I)
         if not m:
             continue
-        verdict, fact_line, reason = m.group(1).upper(), m.group(2).strip(), (m.group(3) or "").strip()
-        out[fact_line] = (verdict == "KEEP", reason[:120])
+        verdict, rest = m.group(1).upper(), m.group(2).strip()
+        # The reason is separated by ` :: `; a fact line may itself carry the extractor's
+        # `:: quote @ msg_index` suffix, so split on the LAST separator (the reason is short,
+        # the quote lives inside the line the reviewer echoes).
+        fact_line, sep, reason = rest.rpartition(" :: ")
+        if not sep:
+            fact_line, reason = rest, ""
+        fact_line, reason = fact_line.strip(), reason.strip()
+        if verdict == "CODE_ONLY":
+            out[fact_line] = (False, ("code_only" + (f": {reason}" if reason else ""))[:120])
+        else:
+            out[fact_line] = (verdict == "KEEP", reason[:120])
     return out
 
 

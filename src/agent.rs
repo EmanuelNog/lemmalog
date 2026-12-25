@@ -711,12 +711,14 @@ impl<X: Extractor> AgentMemory<X> {
             report.added += 1;
             return;
         }
-        if open.iter().any(|k| k[2] == obj) {
-            // same fact re-observed: merge annotation, no structural change
-            let mut k = open[0].clone();
-            k[2] = obj;
+        if let Some(matched) = open.iter().find(|k| k[2] == obj) {
+            // same fact re-observed: merge annotation, no structural change.
+            // br-gx5.134.29: re-declare the MATCHING edge, not open[0]. When the slot is
+            // multi-valued and holds several objects, open[0] has another object's
+            // valid_from; cloning it and swapping the object wrote a duplicate edge row
+            // carrying a sibling's history (44 -> 45 rows on `exposes`).
             self.engine
-                .declare("edge", &k, Ann::base(c.confidence, [ep.id.clone()]));
+                .declare("edge", matched, Ann::base(c.confidence, [ep.id.clone()]));
             report.noop += 1;
             return;
         }
@@ -759,9 +761,22 @@ impl<X: Extractor> AgentMemory<X> {
             "value_of",
             "current_value",
         ];
+        // One measurement reading per subject/relation (br-gx5.134.34): the sweep's
+        // FUNCTIONAL_RELATIONS treats these measurement slots as functional, so the
+        // engine must agree — otherwise a same-timestamp batch that writes the old then
+        // the new value leaves BOTH open (the live 10:46 batch: rendered_cells 57x16 and
+        // 160x45 both current). Exact names, not a prefix: `rendered` is not a slot.
+        const FUNCTIONAL_EXACT: [&str; 5] = [
+            "rendered_cells",
+            "rendered_as",
+            "renders_as",
+            "rendered_before",
+            "rendered_after",
+        ];
         let pred_name = self.engine.interner.display(&pred).to_string();
         let multi = MULTI.iter().any(|m| pred_name.starts_with(m));
-        let functional = FUNCTIONAL.iter().any(|f| pred_name.starts_with(f));
+        let functional = FUNCTIONAL.iter().any(|f| pred_name.starts_with(f))
+            || FUNCTIONAL_EXACT.iter().any(|f| pred_name == *f);
         let exclusive = functional || !self.engine.query("exclusive", &[Some(pred)]).is_empty();
         if exclusive && !multi {
             // An open edge whose valid_from is LATER than this fact's ts must
